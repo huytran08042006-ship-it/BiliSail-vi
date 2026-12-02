@@ -4,56 +4,59 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Phiên bản x.y.z+N (để trống dùng pubspec.yaml)'
+        description: 'Phien ban x.y.z+N (de trong dung pubspec.yaml)'
         type: string
         default: ''
 
 concurrency:
   group: vi-ios-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   ios:
-    name: iOS arm64 unsigned IPA
-    runs-on: macos-15
-    timeout-minutes: 180
+    name: iOS arm64 unsigned IPA (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
 
-      - name: Chọn Xcode mới nhất có trên runner
+      - name: Chon Xcode moi nhat co tren runner
         shell: bash
         run: |
           latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
           sudo xcode-select -s "$latest"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          which pod && pod --version || true
 
-      - name: Cài Flutter theo .flutter-version
+      - name: Cai Flutter theo .flutter-version
         uses: ./.github/actions/restore-flutter
         with:
           architecture: arm64
           cache-sdk: 'true'
 
-      - name: Build IPA chưa ký
+      - name: Build IPA chua ky
         shell: pwsh
         env:
           BUILD_VERSION: ${{ inputs.version }}
           BILISAIL_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./tool/build-release.ps1 -Target ios-arm64 -Version $env:BUILD_VERSION
 
-      - name: Liệt kê sản phẩm
+      - name: Liet ke san pham
         if: always()
         shell: bash
         run: |
-          ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'không có artifacts'
+          ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'khong co artifacts'
 
-      - name: Tải lên IPA
+      - name: Tai len IPA
         uses: actions/upload-artifact@v4
         with:
-          name: BiliSail-vi-ios-unsigned
+          name: BiliSail-vi-ios-unsigned-${{ matrix.runner }}
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
