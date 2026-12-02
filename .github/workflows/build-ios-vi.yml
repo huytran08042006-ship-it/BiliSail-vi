@@ -1,0 +1,60 @@
+name: Build VI iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Phiên bản x.y.z+N (để trống dùng pubspec.yaml)'
+        type: string
+        default: ''
+
+concurrency:
+  group: vi-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS arm64 unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Chọn Xcode mới nhất có trên runner
+        shell: bash
+        run: |
+          latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          which pod && pod --version || true
+
+      - name: Cài Flutter theo .flutter-version
+        uses: ./.github/actions/restore-flutter
+        with:
+          architecture: arm64
+          cache-sdk: 'true'
+
+      - name: Build IPA chưa ký
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+          BILISAIL_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./tool/build-release.ps1 -Target ios-arm64 -Version $env:BUILD_VERSION
+
+      - name: Liệt kê sản phẩm
+        if: always()
+        shell: bash
+        run: |
+          ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'không có artifacts'
+
+      - name: Tải lên IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliSail-vi-ios-unsigned
+          path: |
+            artifacts/ios-arm64/release/*.ipa
+            artifacts/ios-arm64/release/*.json
+          if-no-files-found: error

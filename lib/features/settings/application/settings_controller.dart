@@ -1,0 +1,427 @@
+import 'dart:async';
+
+import '../../../domain/recommendation_settings.dart';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../domain/responsive_layout_settings.dart';
+import '../domain/app_settings.dart';
+import '../domain/shortcut_settings.dart';
+import '../domain/settings_repository.dart';
+
+final settingsRepositoryProvider = Provider<SettingsRepository>(
+  (ref) =>
+      throw UnimplementedError('SettingsRepository must be provided by app'),
+);
+
+final settingsDefaultsProvider = Provider<AppSettings>(
+  (ref) => const AppSettings.defaults(),
+);
+
+final appIconServiceProvider = Provider<AppIconService>(
+  (ref) => const UnsupportedAppIconService(),
+);
+
+final settingsControllerProvider =
+    AsyncNotifierProvider<SettingsController, AppSettings>(
+      SettingsController.new,
+    );
+
+final class SettingsController extends AsyncNotifier<AppSettings> {
+  Future<void> _writeQueue = Future<void>.value();
+  AppSettings? _persisted;
+  int _revision = 0;
+  int _shortcutCommitRevision = 0;
+  bool iconRestoreFailed = false;
+
+  @override
+  Future<AppSettings> build() async {
+    ++_revision;
+    await _writeQueue;
+    var loaded = await ref.read(settingsRepositoryProvider).load();
+    iconRestoreFailed = false;
+    try {
+      final actual = await ref
+          .read(appIconServiceProvider)
+          .restore(loaded.appIcon);
+      if (actual != loaded.appIcon) {
+        loaded = loaded.copyWith(appIcon: actual);
+        await ref.read(settingsRepositoryProvider).save(loaded);
+      }
+    } on Exception {
+      // An icon failure must not prevent the rest of the app from starting.
+      // Settings exposes the failure and lets the user retry explicitly.
+      iconRestoreFailed = true;
+    }
+    _persisted = loaded;
+    return loaded;
+  }
+
+  Future<void> setShortcuts(ShortcutSettings value) async {
+    if (value.conflict case final String conflict) {
+      throw ArgumentError(conflict);
+    }
+    await future;
+    final write = _writeQueue.then((_) async {
+      if (!ref.mounted) return;
+      final current = state.requireValue;
+      final next = current.copyWith(shortcuts: value);
+      await ref.read(settingsRepositoryProvider).save(next);
+      _persisted = next;
+      ++_shortcutCommitRevision;
+      if (ref.mounted) {
+        // Other settings can change while persistence is in flight.
+        state = AsyncData(state.requireValue.copyWith(shortcuts: value));
+      }
+    });
+    _writeQueue = write.then((_) {}, onError: (Object _, StackTrace _) {});
+    await write;
+  }
+
+  Future<void> setTheme(AppThemePreference value) =>
+      update((current) => current.copyWith(theme: value));
+  Future<void> setOrientation(AppOrientationPreference value) =>
+      update((current) => current.copyWith(orientation: value));
+  Future<void> setAppIcon(AppIconPreference value) async {
+    await _updateSettings((current) => current, appIcon: value);
+  }
+
+  Future<void> setRecommendations(RecommendationSettings value) =>
+      update((current) => current.copyWith(recommendations: value));
+  Future<void> setNavigationMode(WorkspaceNavigationMode value) =>
+      update((current) => current.copyWith(navigationMode: value));
+  Future<void> setPredictiveBackEnabled(bool value) =>
+      update((current) => current.copyWith(predictiveBackEnabled: value));
+  Future<void> setCloseTabOnMiddleClick(bool value) =>
+      update((current) => current.copyWith(closeTabOnMiddleClick: value));
+  Future<void> setCloseTabOnRightClick(bool value) =>
+      update((current) => current.copyWith(closeTabOnRightClick: value));
+  Future<void> setCloseTabOnDoubleClick(bool value) =>
+      update((current) => current.copyWith(closeTabOnDoubleClick: value));
+  Future<void> setNavigationBarMode(NavigationBarMode value) =>
+      update((current) => current.copyWith(navigationBarMode: value));
+  Future<void> setShowFeaturedNavigation(bool value) =>
+      update((current) => current.copyWith(showFeaturedNavigation: value));
+  Future<void> setSidebarStyle(SidebarStyle value) =>
+      update((current) => current.copyWith(sidebarStyle: value));
+  Future<void> setSidebarCollapsed(bool value) =>
+      update((current) => current.copyWith(sidebarCollapsed: value));
+  Future<void> setCardCoverRatio(CardCoverGroup group, CardCoverRatio value) =>
+      update(
+        (current) => current.copyWith(
+          responsiveLayout: current.responsiveLayout.copyWith(
+            cardCoverRatios: {
+              ...current.responsiveLayout.cardCoverRatios,
+              group: value,
+            },
+          ),
+        ),
+      );
+  Future<void> setVideoGridMinWidths(List<int>? value) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        videoGridMinWidths: value,
+        resetVideoGrid: value == null,
+      ),
+    ),
+  );
+  Future<void> setNavigationBreakpoints(
+    int navigationBarBreakpoint,
+    int sidebarExpandedWidth,
+  ) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        navigationBarBreakpoint: navigationBarBreakpoint,
+        sidebarExpandedWidth: sidebarExpandedWidth,
+      ),
+    ),
+  );
+  Future<void> setPlaybackSideBySideWidth(int value) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        playbackSideBySideWidth: value,
+      ),
+    ),
+  );
+  Future<void> setPlaybackSidebarWidth(double value) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        playbackSidebarWidth: value,
+      ),
+    ),
+  );
+  Future<void> setPlaybackSplitStyle(
+    PlaybackSplitPage page,
+    PlaybackSplitStyle value,
+  ) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        playbackSplitStyles: {
+          ...current.responsiveLayout.playbackSplitStyles,
+          page: value,
+        },
+      ),
+    ),
+  );
+  Future<void> setArticleWidthFraction(double value) => update(
+    (current) => current.copyWith(
+      responsiveLayout: current.responsiveLayout.copyWith(
+        articleWidthFraction: value,
+      ),
+    ),
+  );
+  Future<void> setDefaultDynamicTab(DynamicPageTab value) =>
+      update((current) => current.copyWith(defaultDynamicTab: value));
+  Future<void> setAllowConcurrentPlayback(bool value) =>
+      update((current) => current.copyWith(allowConcurrentPlayback: value));
+  Future<void> setFont(AppFontPreference value) =>
+      update((current) => current.copyWith(font: value));
+  Future<void> setInterfaceScale(InterfaceScalePreference value) =>
+      update((current) => current.copyWith(interfaceScale: value));
+  Future<void> setSystemFont(String family) => update(
+    (current) => current.copyWith(
+      font: AppFontPreference.installed,
+      systemFontFamily: family,
+    ),
+  );
+  Future<void> setCacheImages(bool value) =>
+      update((current) => current.copyWith(cacheImages: value));
+  Future<void> setRecordSearchHistory(bool value) =>
+      update((current) => current.copyWith(recordSearchHistory: value));
+  Future<void> setCheckPrereleaseUpdates(bool value) =>
+      update((current) => current.copyWith(checkPrereleaseUpdates: value));
+  Future<void> setWheelDampingRatio(double value) =>
+      update((current) => current.copyWith(wheelDampingRatio: value));
+  Future<void> setWheelScrollAnimation(WheelScrollAnimation value) =>
+      update((current) => current.copyWith(wheelScrollAnimation: value));
+  Future<void> setChromiumScrollCurve(ChromiumScrollCurve value) =>
+      update((current) => current.copyWith(chromiumScrollCurve: value));
+  Future<void> setWheelScrollDistanceMultiplier(double value) => update(
+    (current) => current.copyWith(wheelScrollDistanceMultiplier: value),
+  );
+  Future<void> setWheelScrollDurationMultiplier(double value) => update(
+    (current) => current.copyWith(wheelScrollDurationMultiplier: value),
+  );
+  Future<void> resetWheelScrollParameters() => update(
+    (current) => current.copyWith(
+      chromiumScrollCurve: ChromiumScrollCurve.easeInOut,
+      wheelScrollDistanceMultiplier: 1,
+      wheelScrollDurationMultiplier: defaultWheelScrollDurationMultiplier,
+    ),
+  );
+  Future<void> setDanmakuEnabled(bool value) =>
+      update((current) => current.copyWith(danmakuEnabled: value));
+  Future<void> setShowCollapsedProgress(bool value) =>
+      update((current) => current.copyWith(showCollapsedProgress: value));
+  Future<void> setHighEnergyProgressEnabled(bool value) =>
+      update((current) => current.copyWith(highEnergyProgressEnabled: value));
+  Future<void> setPlayerControlsMode(PlayerControlsMode value) =>
+      update((current) => current.copyWith(playerControlsMode: value));
+  Future<void> setFeaturedOverlayBackgroundOpacity(double value) => update(
+    (current) => current.copyWith(featuredOverlayBackgroundOpacity: value),
+  );
+  Future<void> setFullscreenSwipeControls(bool value) =>
+      update((current) => current.copyWith(fullscreenSwipeControls: value));
+  Future<void> setDanmakuShowVip(bool value) =>
+      update((current) => current.copyWith(danmakuShowVip: value));
+  Future<void> setDanmakuOpacity(double value) =>
+      update((current) => current.copyWith(danmakuOpacity: value));
+  Future<void> setDanmakuFontScale(double value) =>
+      update((current) => current.copyWith(danmakuFontScale: value));
+  Future<void> setDanmakuSendStyle(
+    ({int mode, int color, bool colorful}) value,
+  ) => update((current) => current.copyWith(danmakuSendStyle: value));
+  Future<void> setAutoPlay(bool value) =>
+      update((current) => current.copyWith(autoPlay: value));
+  Future<void> setBackgroundPlayback(bool value) =>
+      update((current) => current.copyWith(backgroundPlayback: value));
+  Future<void> setDefaultShowComments(bool value) =>
+      update((current) => current.copyWith(defaultShowComments: value));
+  Future<void> setAutoCollapsePlaybackSidebar(bool value) =>
+      update((current) => current.copyWith(autoCollapsePlaybackSidebar: value));
+  Future<void> setVideoCardHoverPlayback(bool value) =>
+      update((current) => current.copyWith(videoCardHoverPlayback: value));
+
+  Future<void> setContinuousRelatedPlayback(bool value) =>
+      update((current) => current.copyWith(continuousRelatedPlayback: value));
+  Future<void> setContinuousPlayback(bool value) =>
+      update((current) => current.copyWith(continuousPlayback: value));
+  Future<void> setPlaybackMode(PlaybackMode value) =>
+      update((current) => current.copyWith(playbackMode: value));
+  Future<void> setResumePlayback(bool value) =>
+      update((current) => current.copyWith(resumePlayback: value));
+  Future<void> setPreferredQuality(int value) =>
+      update((current) => current.copyWith(preferredQuality: value));
+  Future<void> setPreferredLiveQuality(int value) =>
+      update((current) => current.copyWith(preferredLiveQuality: value));
+  Future<void> setLiveStreamPreference(LiveStreamPreference value) =>
+      update((current) => current.copyWith(liveStreamPreference: value));
+  Future<void> setPreferredAudioQuality(AudioQualityPreference value) =>
+      update((current) => current.copyWith(preferredAudioQuality: value));
+  Future<void> setPreferredVideoCodec(VideoCodecPreference value) =>
+      update((current) => current.copyWith(preferredVideoCodec: value));
+  Future<void> setMediaCdn(MediaCdnPreference value) =>
+      update((current) => current.copyWith(mediaCdn: value));
+  Future<void> setVideoDecoding(VideoDecodingPreference value) =>
+      update((current) => current.copyWith(videoDecoding: value));
+  Future<void> setAndroidVideoOutput(AndroidVideoOutputPreference value) =>
+      update((current) => current.copyWith(androidVideoOutput: value));
+  Future<void> setDefaultPlaybackRate(double value) =>
+      update((current) => current.copyWith(defaultPlaybackRate: value));
+  Future<void> setPlaybackRates(List<double> values) => update(
+    (current) => current.copyWith(
+      playbackRates: values,
+      defaultPlaybackRate: values.contains(current.defaultPlaybackRate)
+          ? current.defaultPlaybackRate
+          : 1.0,
+    ),
+  );
+  Future<void> setRememberPlaybackRate(bool value) =>
+      update((current) => current.copyWith(rememberPlaybackRate: value));
+  Future<void> setDefaultVolume(double value) =>
+      update((current) => current.copyWith(defaultVolume: value));
+  Future<void> setRememberVolumeGlobally(bool value) =>
+      update((current) => current.copyWith(rememberVolumeGlobally: value));
+  Future<void> setDanmakuArea(double value) =>
+      update((current) => current.copyWith(danmakuArea: value));
+  Future<void> setDanmakuTopMargin(double value) =>
+      update((current) => current.copyWith(danmakuTopMargin: value));
+  Future<void> setDanmakuLineSpacing(double value) =>
+      update((current) => current.copyWith(danmakuLineSpacing: value));
+  Future<void> setDanmakuSpeed(double value) =>
+      update((current) => current.copyWith(danmakuSpeed: value));
+  Future<void> setDanmakuMaxPerSecond(int value) =>
+      update((current) => current.copyWith(danmakuMaxPerSecond: value));
+  Future<void> setDanmakuMaxOnScreen(int value) =>
+      update((c) => c.copyWith(danmakuMaxOnScreen: value));
+  Future<void> setDanmakuScrollEnabled(bool value) =>
+      update((current) => current.copyWith(danmakuScrollEnabled: value));
+  Future<void> setDanmakuTopEnabled(bool value) =>
+      update((current) => current.copyWith(danmakuTopEnabled: value));
+  Future<void> setDanmakuBottomEnabled(bool value) =>
+      update((current) => current.copyWith(danmakuBottomEnabled: value));
+  Future<void> setDanmakuFont(DanmakuFontPreference value) =>
+      update((c) => c.copyWith(danmakuFont: value));
+  Future<void> setDanmakuBold(bool value) =>
+      update((c) => c.copyWith(danmakuBold: value));
+  Future<void> setDanmakuStyle(DanmakuStylePreference value) =>
+      update((c) => c.copyWith(danmakuStyle: value));
+  Future<void> setDanmakuMergeDuplicates(bool value) =>
+      update((c) => c.copyWith(danmakuMergeDuplicates: value));
+  Future<void> setDanmakuBlockColored(bool value) =>
+      update((c) => c.copyWith(danmakuBlockColored: value));
+  Future<void> setDanmakuMinimumWeight(int value) =>
+      update((c) => c.copyWith(danmakuMinimumWeight: value));
+  Future<void> setDanmakuOffset(Duration value) =>
+      update((c) => c.copyWith(danmakuOffset: value));
+  Future<void> setDanmakuBlockedWords(List<String> value) =>
+      update((current) => current.copyWith(danmakuBlockedWords: value));
+  Future<void> setSubtitlesEnabled(bool value) =>
+      update((current) => current.copyWith(subtitlesEnabled: value));
+  Future<void> setSubtitleFontScale(double value) =>
+      update((current) => current.copyWith(subtitleFontScale: value));
+  Future<void> setSubtitleBackgroundOpacity(double value) =>
+      update((current) => current.copyWith(subtitleBackgroundOpacity: value));
+  Future<void> setSubtitleBottomPadding(double value) =>
+      update((current) => current.copyWith(subtitleBottomPadding: value));
+  Future<void> setSponsorBlockMode(SponsorBlockMode value) =>
+      update((current) => current.copyWith(sponsorBlockMode: value));
+  Future<void> setAutoSkipPgcIntroOutro(bool value) =>
+      update((current) => current.copyWith(autoSkipPgcIntroOutro: value));
+  Future<void> setSponsorBlockBottomPadding(double value) =>
+      update((current) => current.copyWith(sponsorBlockBottomPadding: value));
+  Future<void> setSponsorBlockCategories(List<String> value) =>
+      update((current) => current.copyWith(sponsorBlockCategories: value));
+
+  Future<void> resetToDefaults() async {
+    final defaults = ref.read(settingsDefaultsProvider);
+    await _updateSettings(
+      (current) => defaults.copyWith(
+        shortcuts: current.shortcuts,
+        appIcon: current.appIcon,
+      ),
+      shortcuts: defaults.shortcuts,
+      appIcon:
+          ref.read(appIconServiceProvider).surface == AppIconSurface.unsupported
+          ? null
+          : defaults.appIcon,
+    );
+  }
+
+  @override
+  Future<AppSettings> update(
+    FutureOr<AppSettings> Function(AppSettings) cb, {
+    FutureOr<AppSettings> Function(Object, StackTrace)? onError,
+  }) => _updateSettings(cb);
+
+  Future<AppSettings> _updateSettings(
+    FutureOr<AppSettings> Function(AppSettings) cb, {
+    ShortcutSettings? shortcuts,
+    AppIconPreference? appIcon,
+  }) async {
+    final previous = state.asData?.value ?? await future;
+    final shortcutRevision = _shortcutCommitRevision;
+    final candidate = cb(previous);
+    final next =
+        (candidate is Future<AppSettings> ? await candidate : candidate)
+            .normalized();
+    final revision = ++_revision;
+    state = AsyncData(next.copyWith(appIcon: state.requireValue.appIcon));
+    final repository = ref.read(settingsRepositoryProvider);
+    final write = _writeQueue.then((_) async {
+      // A queued appearance/player setting must preserve a shortcut snapshot
+      // committed after this optimistic update was prepared.
+      final candidate = shortcuts != null
+          ? next.copyWith(shortcuts: shortcuts)
+          : shortcutRevision == _shortcutCommitRevision
+          ? next
+          : next.copyWith(shortcuts: _persisted?.shortcuts ?? next.shortcuts);
+      // Icon changes are committed only after the OS and storage both succeed.
+      // Concurrent theme/player edits keep the most recently committed icon.
+      final previousIcon = _persisted?.appIcon ?? previous.appIcon;
+      final persisted = candidate.copyWith(appIcon: appIcon ?? previousIcon);
+      final icons = ref.read(appIconServiceProvider);
+      try {
+        if (appIcon != null) await icons.apply(appIcon);
+        await repository.save(persisted);
+      } catch (_) {
+        if (appIcon != null) {
+          try {
+            await icons.apply(previousIcon);
+          } on Exception {
+            iconRestoreFailed = true;
+          }
+        }
+        rethrow;
+      }
+      _persisted = persisted;
+      if (ref.mounted) {
+        state = AsyncData(
+          state.requireValue.copyWith(appIcon: persisted.appIcon),
+        );
+        if (appIcon != null) iconRestoreFailed = false;
+      }
+      if (shortcuts != null) {
+        // Reset shortcuts only after saving, just like an explicit shortcut edit.
+        ++_shortcutCommitRevision;
+        if (ref.mounted) {
+          state = AsyncData(state.requireValue.copyWith(shortcuts: shortcuts));
+        }
+      }
+    });
+    // A failed write must not prevent a newer setting from reaching storage.
+    _writeQueue = write.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    try {
+      await write;
+      return next;
+    } catch (_) {
+      if (ref.mounted && revision == _revision) {
+        state = AsyncData(_persisted ?? previous);
+      }
+      rethrow;
+    }
+  }
+}

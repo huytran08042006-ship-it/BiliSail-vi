@@ -1,0 +1,3644 @@
+import 'media_command_pump.dart';
+import 'listening_sleep_timer.dart';
+
+import 'dart:async';
+
+import 'package:bili_danmaku/bili_danmaku.dart';
+import 'package:bili_player/bili_player.dart';
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../domain/app_failure.dart';
+import '../../../core/logging/playback_diagnostic_log.dart'
+    show LiveRecoveryOutcome;
+import '../../../core/platform/playback_audio_focus.dart';
+import '../../../domain/request_cancellation.dart';
+import '../../../domain/video.dart';
+import '../../../domain/recommendation_playback_context.dart';
+import '../domain/playback_repository.dart';
+import '../domain/high_energy_trend.dart';
+import '../domain/subtitle_cue_index.dart';
+import '../domain/content_playback.dart';
+import '../domain/comment_window.dart';
+import '../domain/sponsor_repository.dart';
+import '../domain/playback_history_repository.dart';
+import 'card_preview_playback.dart';
+import 'featured_prepared_engine.dart';
+import 'playback_history_reporter.dart';
+import 'playback_rate_memory.dart';
+import 'playback_volume_memory.dart';
+import 'playback_listening_mode.dart';
+import 'playback_startup_diagnostics.dart';
+import 'playback_source_selection.dart';
+import '../../settings/domain/app_settings.dart';
+
+part 'featured_session_preparation.dart';
+
+final playbackSessionProvider = Provider<PlaybackSession>(
+  (ref) => throw UnimplementedError('PlaybackSession'),
+  dependencies: const [],
+);
+
+/// One page-owned native engine. Metadata and frequent position notifications
+/// are separate so a position sample never rebuilds a whole route.
+class PlaybackSession extends ChangeNotifier {
+  PlaybackSession({
+    required PlayerEngine engine,
+    this.featuredStandby,
+    this.resolveFeatured,
+    required this.repository,
+    required this.progress,
+    required this.accountScope,
+    this.audioFocus,
+    this.cardPreviews,
+    this.sponsorRepository,
+    this.contentRepository,
+    this.isRoomLive,
+    this.onLiveRecovery,
+    this.defaultLiveQuality,
+    this.metadataRepository,
+    this.historyRepository,
+    int Function()? sessionEpoch,
+    Duration Function()? historyNow,
+    Duration Function()? danmakuNow,
+    DateTime Function()? sleepTimerNow,
+    ListeningSleepTimer? sleepTimer,
+    this.startupNow,
+    PlaybackRateMemory? rateMemory,
+    PlaybackVolumeMemory? volumeMemory,
+    PlaybackListeningMode? listeningMode,
+    PlaybackStartupDiagnostics? startupDiagnostics,
+  }) : _engine = engine,
+       sessionEpoch = sessionEpoch ?? _zeroEpoch,
+       startupDiagnostics = startupDiagnostics ?? PlaybackStartupDiagnostics(),
+       _rateMemory = rateMemory ?? PlaybackRateMemory(),
+       _volumeMemory = volumeMemory ?? PlaybackVolumeMemory(),
+       _listeningMode = listeningMode ?? PlaybackListeningMode(),
+       _ownsSleepTimer = sleepTimer == null {
+    _listeningMode.addListener(_applyListeningMode);
+    _clock.start();
+    this.sleepTimer =
+        sleepTimer ??
+        ListeningSleepTimer(now: sleepTimerNow, onElapsed: pauseForSleepTimer);
+    final history = historyRepository;
+    _historyReporter = history == null
+        ? null
+        : PlaybackHistoryReporter(
+            repository: history,
+            accountScope: accountScope,
+            sessionEpoch: this.sessionEpoch,
+            now: historyNow ?? () => _clock.elapsed,
+            onResult: (generation, failure) {
+              if (_disposed ||
+                  generation != _generation ||
+                  media == null ||
+                  _scope != accountScope() ||
+                  _epoch != this.sessionEpoch()) {
+                return;
+              }
+              if (failure != null) {
+                auxiliaryMessage = 'Báo cáo tiến trình đám mây không thành công, tiến trình cục bộ vẫn sẽ được lưu';
+                _notify();
+              } else if (auxiliaryMessage == 'Báo cáo tiến trình đám mây không thành công, tiến trình cục bộ vẫn sẽ được lưu') {
+                auxiliaryMessage = null;
+                _notify();
+              }
+            },
+          );
+    danmaku = DanmakuController(
+      monotonicNow: danmakuNow ?? () => _clock.elapsed,
+    );
+    _listenToEngine(engine);
+  }
+
+  void _listenToEngine(PlayerEngine source) {
+    _subscriptions.add(
+      source.snapshots.listen((snapshot) {
+        if (identical(engine, source)) _onSnapshot(snapshot);
+      }),
+    );
+    _subscriptions.add(
+      source.failures.listen((failure) {
+        if (!identical(engine, source) ||
+            failure.generation != engine.currentSnapshot.generation ||
+            _resolving ||
+            _closing) {
+          return;
+        }
+        if (_scheduleNetworkRetry(failure.kind, failure.generation, media)) {
+          return;
+        }
+        unawaited(_releaseAudioFocus());
+        error =
+            contentTarget is OfflinePlaybackTarget &&
+                failure.kind != PlayerFailureKind.audioOutput
+            ? 'Phát lại video cục bộ không thành công. Tệp có thể không được giải mã hoặc không thể truy cập được nữa.'
+            : failure.message;
+        _notify();
+      }),
+    );
+  }
+
+  final SponsorRepository? sponsorRepository;
+  final PlaybackAudioFocus? audioFocus;
+  int? _interruptedGeneration;
+  int _audioIntentRevision = 0;
+  bool _ducked = false;
+
+  void _onAudioFocus(PlaybackAudioEvent event) {
+    if (_closing || _disposed || !sourceMatchesAccount) return;
+    switch (event) {
+      case PlaybackAudioEvent.interrupt:
+        if (!_playbackAllowed || !_desiredPlaying) return;
+        _setDucked(false);
+        ++_audioIntentRevision;
+        _interruptedGeneration = _generation;
+        unawaited(_pause());
+      case PlaybackAudioEvent.stop:
+        unawaited(pause());
+      case PlaybackAudioEvent.endWithoutResume:
+        if (_interruptedGeneration == _generation) {
+          unawaited(_releaseAudioFocus());
+        }
+      case PlaybackAudioEvent.resume:
+        final interrupted = _interruptedGeneration;
+        if (interrupted == _generation &&
+            _playbackAllowed &&
+            !sleepTimer.elapsed) {
+          unawaited(play());
+        }
+      case PlaybackAudioEvent.duck:
+      case PlaybackAudioEvent.unduck:
+        _setDucked(event == PlaybackAudioEvent.duck);
+    }
+  }
+
+  void _setDucked(bool ducked) {
+    if (_ducked == ducked) return;
+    _ducked = ducked;
+    unawaited(_applyAudioGain());
+  }
+
+  Future<void> _releaseAudioFocus() async {
+    _interruptedGeneration = null;
+    _setDucked(false);
+    await audioFocus?.release(_onAudioFocus);
+  }
+
+  Future<bool> _requestAudioFocus(int generation) async {
+    final revision = _audioIntentRevision;
+    final granted = await audioFocus!.request(_onAudioFocus);
+    if (_disposed ||
+        _closing ||
+        revision != _audioIntentRevision ||
+        generation != _generation ||
+        !_desiredPlaying ||
+        !_playbackAllowed ||
+        !sourceMatchesAccount) {
+      return false;
+    }
+    if (!granted) {
+      _desiredPlaying = false;
+      await _releaseAudioFocus();
+      _notify();
+    }
+    return granted;
+  }
+
+  final PlaybackRateMemory _rateMemory;
+  final PlaybackVolumeMemory _volumeMemory;
+  final PlaybackListeningMode _listeningMode;
+  AppSettings _settings = const AppSettings.defaults();
+  List<double> get playbackRates => _settings.playbackRates;
+  RequestCancellation? _sponsorCancellation;
+  List<SponsorSegment> sponsorSegments = const [];
+  final Set<String> _skippedSponsors = {};
+  bool sponsorLoading = false;
+  String? sponsorMessage;
+  bool _sponsorSeeking = false;
+  SponsorSegment? get currentSponsor => sponsorSegments
+      .where(
+        (segment) =>
+            segment.matches(snapshots.value.duration) &&
+            snapshots.value.position >= segment.start &&
+            snapshots.value.position < segment.end,
+      )
+      .firstOrNull;
+  PlayerEngine _engine;
+  PlayerEngine get engine => _engine;
+  final FeaturedPreparedEngine? featuredStandby;
+  final FeaturedMediaResolver? resolveFeatured;
+  Object? _featuredOwner;
+  Object? _featuredHistoryOwner;
+  (VideoId, String?)? _featuredCurrent;
+  (VideoId, String)? _featuredNeighbor;
+  (VideoId, String)? _featuredSwipePreview;
+  final _featuredVisits = <(VideoId, String), _FeaturedVisit>{};
+  ((VideoId, String), Object)? _featuredPlaying;
+  ({
+    Object owner,
+    (VideoId, String) clip,
+    String scope,
+    int epoch,
+    PlayerEngine engine,
+  })?
+  _featuredPresentation;
+  _FeaturedPausedEngine? _featuredPaused;
+  ({(VideoId, String) clip, PlayerEngine engine})? _featuredClaimed;
+  bool _featuredWaitingForPanel = false;
+  Future<void>? _retiringEngine;
+  final CardPreviewPlayback? cardPreviews;
+  Timer? _recoveryTimer;
+  RequestCancellation? _roomStatusRequest;
+  final _liveReadRetries = <Duration>[];
+  bool _reopening = false;
+  bool _vodRecoveryUsed = false;
+  final PlaybackRepository repository;
+  final PlaybackMetadataRepository? metadataRepository;
+  final ContentPlaybackRepository? contentRepository;
+  final Future<bool> Function(LivePlaybackTarget, RequestCancellation)?
+  isRoomLive;
+  final void Function(int generation, LiveRecoveryOutcome outcome)?
+  onLiveRecovery;
+  final Future<int> Function()? defaultLiveQuality;
+  final PlaybackProgressStore progress;
+  final PlaybackStartupDiagnostics startupDiagnostics;
+  final PlaybackHistoryRepository? historyRepository;
+  late final PlaybackHistoryReporter? _historyReporter;
+  final int Function() sessionEpoch;
+  static int _zeroEpoch() => 0;
+  int _epoch = 0;
+  RecommendationPlaybackContext? _recommendation;
+  final String Function() accountScope;
+  final _clock = Stopwatch();
+  final Duration Function()? startupNow;
+  AudioQualityPreference? _audioQuality;
+
+  bool _scheduleNetworkRetry(
+    PlayerFailureKind kind,
+    int engineGeneration,
+    PlaybackMedia? source,
+  ) {
+    final target = contentTarget;
+    final terminalLiveRead =
+        target is LivePlaybackTarget &&
+        kind == PlayerFailureKind.liveReadTerminated;
+    if (source == null ||
+        (!terminalLiveRead &&
+            kind != PlayerFailureKind.networkRead &&
+            kind != PlayerFailureKind.networkOpen) ||
+        (_reopening && !terminalLiveRead) ||
+        (target is! LivePlaybackTarget && _vodRecoveryUsed) ||
+        _disposed ||
+        _closing ||
+        !_desiredPlaying ||
+        !_playbackAllowed ||
+        contentTarget is OfflinePlaybackTarget ||
+        !sourceMatchesAccount) {
+      return false;
+    }
+    if (_recoveryTimer != null || _roomStatusRequest != null) return true;
+    if (terminalLiveRead) {
+      final now = _clock.elapsed;
+      _liveReadRetries.removeWhere(
+        (attempt) => now - attempt >= const Duration(seconds: 30),
+      );
+      if (_liveReadRetries.length >= 3) {
+        onLiveRecovery?.call(engineGeneration, LiveRecoveryOutcome.retryLimit);
+        error = 'Kết nối phát sóng trực tiếp bị gián đoạn nhiều lần, vui lòng tải lại hoặc chuyển đường dây.';
+        return false;
+      }
+      _liveReadRetries.add(now);
+    }
+    final generation = _generation;
+    error = null;
+    // Running read errors have already passed the SDK buffer check after 3s.
+    // A terminal network error has no active reader left to check.
+    _recoveryTimer = Timer(
+      kind == PlayerFailureKind.networkRead
+          ? Duration.zero
+          : const Duration(seconds: 3),
+      () async {
+        _recoveryTimer = null;
+        bool current() =>
+            !_disposed &&
+            !_closing &&
+            generation == _generation &&
+            engineGeneration == engine.currentSnapshot.generation &&
+            _desiredPlaying &&
+            _playbackAllowed &&
+            sourceMatchesAccount;
+        if (!current()) return;
+        final readStatus = isRoomLive;
+        if (terminalLiveRead && readStatus != null) {
+          final token = _roomStatusRequest = RequestCancellation();
+          try {
+            final onAir = await readStatus(
+              target,
+              token,
+            ).timeout(const Duration(seconds: 8));
+            if (token.isCancelled || !current()) return;
+            onLiveRecovery?.call(
+              engineGeneration,
+              onAir
+                  ? LiveRecoveryOutcome.roomLive
+                  : LiveRecoveryOutcome.roomOffline,
+            );
+            if (!onAir) {
+              _desiredPlaying = false;
+              unawaited(_releaseAudioFocus());
+              return;
+            }
+          } on Exception {
+            if (!token.isCancelled && current()) {
+              onLiveRecovery?.call(
+                engineGeneration,
+                LiveRecoveryOutcome.statusUnavailable,
+              );
+              _desiredPlaying = false;
+              error = 'Không thể xác nhận trạng thái phát sóng trực tiếp, vui lòng tải lại.';
+              unawaited(_releaseAudioFocus());
+            }
+            return;
+          } finally {
+            token.cancel();
+            if (identical(_roomStatusRequest, token)) {
+              _roomStatusRequest = null;
+              _notify();
+            }
+          }
+        }
+        if (current()) await _retry(source);
+      },
+    );
+    _notify();
+    return true;
+  }
+
+  void _cancelRecovery() {
+    _roomStatusRequest?.cancel();
+    _roomStatusRequest = null;
+    if (_recoveryTimer != null) {
+      error = 'Quá trình tải âm thanh và video bị gián đoạn, vui lòng tải lại hoặc chuyển dòng.';
+      _recoveryTimer!.cancel();
+      _recoveryTimer = null;
+    }
+    _reopening = false;
+  }
+
+  final _subscriptions = <StreamSubscription<Object?>>[];
+  final _owners = <Object>{};
+  final _checkpoints = <Object, _PlaybackCheckpoint>{};
+  // Only media identity and local playback preferences are retained, never
+  // resolved URLs. Closing the session or changing accounts clears this cache.
+  final _navigationCheckpoints =
+      <
+        (VideoId?, (String, String?)?, ContentPlaybackTarget?),
+        _PlaybackCheckpoint
+      >{};
+  Object? _activeOwner;
+  bool _ownerVisible = true;
+  Duration? _openingPosition;
+  double _openingRate = 1;
+  double _openingVolume = 100;
+  int _quality = 80;
+  int _liveLine = 0;
+  LiveStreamPreference _liveStreamPreference = LiveStreamPreference.automatic;
+  LiveStreamPreference get liveStreamPreference => _liveStreamPreference;
+  int get requestedQuality => _quality;
+
+  /// Index in the selected live stream's server-ordered url_info list.
+  int get liveLine => _liveLine;
+  String? _subtitlePreference;
+  PlaybackVoice _voice = const PlaybackVoice.original();
+  List<PlaybackVoice> _voices = const [];
+  final snapshots = ValueNotifier(
+    const PlaybackSnapshot(phase: PlaybackPhase.idle, generation: 0),
+  );
+  late final DanmakuController danmaku;
+  final danmakuSendStyle =
+      ValueNotifier<({int mode, int color, bool colorful})>((
+        mode: 1,
+        color: 0xffffff,
+        colorful: false,
+      ));
+  final _sentComments = <TimedComment>[];
+  int _sentCommentSequence = 0;
+  final _segments = <int, CommentSegment>{};
+  bool _commentsConfigured = false;
+  Object? _commentRefreshRequest;
+  final _segmentRequests = <int, RequestCancellation>{};
+  final _failedSegments = <int>{};
+  final _prefetchFailedSegments = <int>{};
+  RequestCancellation? _sourceCancellation;
+  RequestCancellation? _cloudResumeCancellation;
+  int _resumeRevision = 0;
+  RequestCancellation? _subtitleCancellation;
+  int _generation = 0;
+  int _mediaGeneration = 0;
+  int _subtitleGeneration = 0;
+  bool _disposed = false;
+  bool _closing = false;
+  bool _resolving = false;
+  int? _openingLiveGeneration;
+  bool _desiredPlaying = true;
+  ({
+    VideoId id,
+    String? cid,
+    bool playing,
+    Duration? position,
+    String scope,
+    int epoch,
+  })?
+  _nextSourceIntent;
+  bool _playbackAllowed = true;
+  Future<void>? _playbackCommands;
+  Duration _lastSaved = const Duration(seconds: -10);
+  int? _lastCommentWindow;
+  String _scope = 'guest';
+  VideoDetail? detail;
+  VideoPart? part;
+  ContentPlaybackTarget? contentTarget;
+  String? contentTitle;
+  bool get isLive => contentTarget is LivePlaybackTarget;
+  bool _audioOnly = false;
+  bool _allowColorFallback = true;
+  bool get audioOnly => _audioOnly;
+  late final ListeningSleepTimer sleepTimer;
+  final bool _ownsSleepTimer;
+  bool get canAutoAdvance => !sleepTimer.elapsed;
+  PlaybackMode get playbackMode => _settings.playbackMode;
+  int _playbackModeRevision = 0;
+  int get playbackModeRevision => _playbackModeRevision;
+  Object? _automaticRepeat;
+
+  void startSleepTimer(Duration duration) {
+    if (_disposed || _closing || isLive || !sourceMatchesAccount) return;
+    sleepTimer.start(duration);
+  }
+
+  void pauseForSleepTimer() {
+    if (_disposed || _closing || !sleepTimer.elapsed) return;
+    _syncFeaturedSwipePreview();
+    final next = _nextSourceIntent;
+    if (next != null) {
+      // Revoke an accepted autoplay intent before its new route can mount.
+      _nextSourceIntent = (
+        id: next.id,
+        cid: next.cid,
+        playing: false,
+        position: next.position,
+        scope: next.scope,
+        epoch: next.epoch,
+      );
+    }
+    unawaited(pause());
+  }
+
+  bool get continuousRelatedPlaybackEnabled =>
+      _settings.playbackMode == PlaybackMode.continuous &&
+      _settings.continuousRelatedPlayback &&
+      canAutoAdvance;
+
+  /// Automatic repeats cannot acknowledge an expired timer as a manual play can.
+  Future<void> repeatCompleted(int generation) async {
+    sleepTimer.checkDeadline();
+    final mode = playbackMode;
+    final modeRevision = playbackModeRevision;
+    if (_disposed ||
+        _closing ||
+        generation != _generation ||
+        !canAutoAdvance ||
+        !sourceMatchesAccount ||
+        !_playbackAllowed ||
+        isLive ||
+        _resolving ||
+        (mode != PlaybackMode.singleLoop && mode != PlaybackMode.listLoop) ||
+        snapshots.value.phase != PlaybackPhase.ended) {
+      return;
+    }
+    final operation = _automaticRepeat = Object();
+    _cancelCloudResume();
+    _desiredPlaying = true;
+    try {
+      await engine.seek(Duration.zero);
+      sleepTimer.checkDeadline();
+      if (_disposed ||
+          generation != _generation ||
+          !identical(_automaticRepeat, operation) ||
+          !sourceMatchesAccount) {
+        return;
+      }
+      if (!canAutoAdvance ||
+          !_playbackAllowed ||
+          playbackModeRevision != modeRevision) {
+        _desiredPlaying = false;
+        return;
+      }
+      danmaku.seekConfirmed(engine.currentSnapshot.position);
+      _lastCommentWindow = null;
+      _ensureComments(engine.currentSnapshot.position);
+      await _syncPlayback(forcePlay: true);
+      if (!_disposed && generation == _generation) await _saveProgress();
+    } on PlayerFailure catch (failure) {
+      if (!_disposed &&
+          generation == _generation &&
+          identical(_automaticRepeat, operation) &&
+          sourceMatchesAccount &&
+          playbackModeRevision == modeRevision) {
+        _desiredPlaying = false;
+        error = failure.message;
+        _notify();
+      }
+    } finally {
+      if (identical(_automaticRepeat, operation)) _automaticRepeat = null;
+    }
+  }
+
+  bool get canListen =>
+      !isLive &&
+      media?.kind == PlaybackMediaKind.dash &&
+      (media?.audio?.urls.isNotEmpty ?? false);
+  String get title => contentTitle ?? detail?.summary.title ?? 'Trình phát';
+  PlaybackMedia? media;
+  String? error;
+  String? auxiliaryMessage;
+  List<SubtitleTrack> subtitleTracks = const [];
+  List<SubtitleCue> _subtitleCues = const [];
+  List<SubtitleCue> get subtitleCues => _subtitleCues;
+  SubtitleCueIndex _subtitleIndex = SubtitleCueIndex(const []);
+  set subtitleCues(List<SubtitleCue> cues) {
+    _subtitleCues = List.unmodifiable(cues);
+    _subtitleIndex = SubtitleCueIndex(_subtitleCues);
+  }
+
+  SubtitleCue? subtitleAt(Duration position) => _subtitleIndex.at(position);
+
+  @visibleForTesting
+  int get subtitleLookupCount => _subtitleIndex.lookupCount;
+  bool subtitleLoading = false;
+  String? subtitleMessage;
+  PlaybackVoice get selectedVoice => _voice;
+  List<PlaybackVoice> get voiceTracks =>
+      contentTarget == null && repository is VoicePlaybackRepository
+      ? _voices
+      : const [];
+  List<VideoChapter> chapters = const [];
+  VideoStoryboard? storyboard;
+  bool storyboardLoading = false;
+  bool _storyboardRequested = false;
+  String? storyboardMessage;
+  String? chaptersMessage;
+  RequestCancellation? _storyboardCancellation;
+  final highEnergy = ValueNotifier<HighEnergyTrend?>(null);
+  final _highEnergySurfaces = <Object>{};
+  RequestCancellation? _highEnergyCancellation;
+  bool _chaptersConfirmedEmpty = false;
+  bool _highEnergyRequested = false;
+
+  Duration get _highEnergyDuration {
+    final resolved = media?.duration ?? Duration.zero;
+    if (resolved > Duration.zero) return resolved;
+    final selected = part?.duration ?? Duration.zero;
+    return selected > Duration.zero ? selected : snapshots.value.duration;
+  }
+
+  void setHighEnergySurfaceVisible(Object owner, bool visible) {
+    if (_disposed || _closing) return;
+    if (visible) {
+      _highEnergySurfaces.add(owner);
+      unawaited(ensureHighEnergy());
+    } else {
+      _highEnergySurfaces.remove(owner);
+      if (_highEnergySurfaces.isEmpty) _cancelHighEnergy();
+    }
+  }
+
+  void _cancelHighEnergy() {
+    if (_highEnergyCancellation != null) {
+      _highEnergyCancellation?.cancel();
+      _highEnergyCancellation = null;
+      _highEnergyRequested = false;
+    }
+  }
+
+  Future<void> ensureHighEnergy() async {
+    final candidate = metadataRepository is HighEnergyRepository
+        ? metadataRepository
+        : repository;
+    final video = detail;
+    final selected = part;
+    if (_disposed ||
+        _closing ||
+        _audioOnly ||
+        !_ownerVisible ||
+        _highEnergySurfaces.isEmpty ||
+        !_settings.highEnergyProgressEnabled ||
+        !_chaptersConfirmedEmpty ||
+        chapters.isNotEmpty ||
+        media == null ||
+        isLive ||
+        contentTarget is OfflinePlaybackTarget ||
+        candidate is! HighEnergyRepository ||
+        video == null ||
+        selected == null ||
+        selected.cid != danmakuCid ||
+        _scope != accountScope() ||
+        _epoch != sessionEpoch() ||
+        _highEnergyDuration <= Duration.zero ||
+        _highEnergyRequested) {
+      return;
+    }
+    final generation = _generation;
+    final token = RequestCancellation();
+    _highEnergyCancellation = token;
+    _highEnergyRequested = true;
+    try {
+      final result = await candidate.highEnergy(
+        video,
+        selected,
+        cancellation: token,
+      );
+      if (!_acceptMetadata(generation, token) ||
+          !_settings.highEnergyProgressEnabled ||
+          !_chaptersConfirmedEmpty ||
+          chapters.isNotEmpty ||
+          _highEnergySurfaces.isEmpty ||
+          !_ownerVisible) {
+        return;
+      }
+      final duration = _highEnergyDuration;
+      highEnergy.value = result != null && result.matchesDuration(duration)
+          ? result
+          : null;
+    } on AppFailure catch (failure) {
+      if (_acceptMetadata(generation, token) &&
+          failure.kind != AppFailureKind.cancelled) {
+        highEnergy.value = null;
+      }
+    } finally {
+      if (identical(_highEnergyCancellation, token)) {
+        _highEnergyCancellation = null;
+      }
+    }
+  }
+
+  int selectedSubtitle = -1;
+  bool commentsEnabled = true;
+  double commentFontScale = 1;
+  bool get isResolving => _resolving;
+  bool get isRecovering =>
+      _recoveryTimer != null || _roomStatusRequest != null || _reopening;
+  int get sourceGeneration => _generation;
+  String get sourceAccountScope => _scope;
+  bool get sourceMatchesAccount =>
+      _scope == accountScope() && _epoch == sessionEpoch();
+
+  bool get hasPlaybackIntent =>
+      _desiredPlaying &&
+      sourceMatchesAccount &&
+      error == null &&
+      (_resolving || media != null);
+
+  /// Set the next source's playback intent before its route loads.
+  /// Direct list selection uses autoplay. Completion advances from zero.
+  bool prepareNextVideo(
+    VideoId id,
+    String cid, {
+    required VideoId nextId,
+    String? nextCid,
+    bool completed = false,
+    bool useAutoPlay = false,
+  }) {
+    if (_disposed ||
+        detail?.summary.id != id ||
+        part?.cid != cid ||
+        _scope != accountScope() ||
+        _epoch != sessionEpoch() ||
+        (completed &&
+            (!canAutoAdvance ||
+                snapshots.value.phase != PlaybackPhase.ended))) {
+      return false;
+    }
+    _nextSourceIntent = (
+      id: nextId,
+      cid: nextCid,
+      playing:
+          completed || (useAutoPlay ? _settings.autoPlay : _desiredPlaying),
+      position: completed ? Duration.zero : null,
+      scope: _scope,
+      epoch: _epoch,
+    );
+    return true;
+  }
+
+  void discardNextVideo() => _nextSourceIntent = null;
+
+  bool get danmakuEnabled => _settings.danmakuEnabled;
+
+  String? get danmakuCid => switch (contentTarget) {
+    LivePlaybackTarget() => null,
+    PgcPlaybackTarget(:final cid) => cid ?? part?.cid,
+    CoursePlaybackTarget(:final cid) => cid,
+    _ => part?.cid,
+  };
+
+  void updateContentTitle(
+    Object owner,
+    ContentPlaybackTarget? target,
+    String? value,
+  ) {
+    if (!ownsPlayback(owner) ||
+        contentTarget != target ||
+        contentTitle == value) {
+      return;
+    }
+    contentTitle = value;
+    _notify();
+  }
+
+  /// The current media owner remains the same when its workspace tab is hidden.
+  bool ownsPlayback(Object owner) =>
+      !_disposed && _owners.contains(owner) && identical(_activeOwner, owner);
+
+  void attach(Object owner) => _owners.add(owner);
+  void _captureOwner() {
+    final owner = _activeOwner;
+    final selected = part;
+    final video = detail;
+    if (owner == null ||
+        (contentTarget == null && (selected == null || video == null))) {
+      return;
+    }
+    final saved = _checkpoints[owner];
+    final previous =
+        saved?.videoId == video?.summary.id &&
+            saved?.partKey == selected?.playbackKey &&
+            saved?.target == contentTarget
+        ? saved
+        : null;
+    final snapshot = snapshots.value;
+    // A failed preparation has no confirmed source: native idle snapshots
+    // must not replace the position/preferences we were trying to restore.
+    final preparing = media == null;
+    final checkpoint = _PlaybackCheckpoint(
+      videoId: video?.summary.id,
+      partKey: selected?.playbackKey,
+      target: contentTarget,
+      scope: _scope,
+      epoch: _epoch,
+      position: preparing
+          ? _openingPosition ?? previous?.position
+          : snapshot.position,
+      rate:
+          _temporaryRateOriginal ?? (preparing ? _openingRate : snapshot.rate),
+      volume: _tabMuted
+          ? _volumeBeforeMute
+          : (preparing ? _openingVolume : snapshot.volume),
+      quality: _quality,
+      liveLine: _liveLine,
+      liveStream: _liveStreamPreference,
+      desiredPlaying: _desiredPlaying,
+      subtitleLabel: _subtitlePreference,
+      voice: _voice,
+      audioQuality: _audioQuality,
+      recommendation: _recommendation,
+    );
+    _checkpoints[owner] = checkpoint;
+    _rememberFeaturedVisit(checkpoint);
+    if (_settings.navigationMode != WorkspaceNavigationMode.multipleTabs &&
+        _featuredPlaying == null &&
+        !_isFeaturedClip(video, selected)) {
+      final key = (video?.summary.id, selected?.playbackKey, contentTarget);
+      _navigationCheckpoints.remove(key);
+      _navigationCheckpoints[key] = checkpoint;
+      // Sixteen back entries plus the current source while capturing a pop.
+      while (_navigationCheckpoints.length > 17) {
+        _navigationCheckpoints.remove(_navigationCheckpoints.keys.first);
+      }
+    }
+  }
+
+  Future<void> activate(
+    Object owner,
+    VideoDetail? video,
+    VideoPart? selected, {
+    ContentPlaybackTarget? target,
+    String? title,
+    bool visible = true,
+    Duration? position,
+    RecommendationPlaybackContext? recommendation,
+  }) async {
+    if (_disposed || !_owners.contains(owner)) return;
+    _featuredWaitingForPanel = false;
+    if (identical(_activeOwner, owner) &&
+        detail?.summary.id == video?.summary.id &&
+        part?.playbackKey == selected?.playbackKey &&
+        contentTarget == target &&
+        _scope == accountScope() &&
+        _epoch == sessionEpoch() &&
+        (media != null || _resolving) &&
+        (position == null || media != null)) {
+      if (recommendation?.matches(
+            video?.summary.id.value ?? '',
+            _epoch,
+            episode: target is PgcPlaybackTarget ? target.episodeId : null,
+          ) ==
+          true) {
+        _recommendation = recommendation;
+      }
+      final wasVisible = _ownerVisible;
+      _ownerVisible = visible;
+      if (!wasVisible && visible) _resumeCommentPresentation();
+      if (wasVisible && !visible) _suspendCommentPresentation();
+      if (!visible) _cancelHighEnergy();
+      if (visible) unawaited(ensureHighEnergy());
+      _restoreFeaturedPresentation(video, selected, target);
+      if (position != null) await seek(position);
+      return;
+    }
+    final sameOwner = identical(_activeOwner, owner);
+    final switchingInteractiveNode =
+        sameOwner &&
+        sourceMatchesAccount &&
+        video?.isInteractive == true &&
+        detail?.summary.id == video?.summary.id &&
+        part?.playbackKey != selected?.playbackKey &&
+        (part?.interactiveEdgeId != null ||
+            selected?.interactiveEdgeId != null);
+    if (switchingInteractiveNode) {
+      sleepTimer.checkDeadline();
+      sleepTimer.acknowledgeElapsed();
+    }
+    final sameKind = contentTarget.runtimeType == target.runtimeType;
+    _captureOwner();
+    final owned = _checkpoints[owner];
+    final openingFeatured = target == null && _isFeaturedClip(video, selected);
+    final saved =
+        owned?.videoId == video?.summary.id &&
+            owned?.partKey == selected?.playbackKey &&
+            owned?.target == target
+        ? owned
+        : openingFeatured
+        ? null
+        : _navigationCheckpoints[(
+            video?.summary.id,
+            selected?.playbackKey,
+            target,
+          )];
+    final featuredVisit = openingFeatured
+        ? _featuredVisits[(video!.summary.id, selected!.cid)]
+        : null;
+    final remembered = featuredVisit?.checkpoint ?? saved;
+    final restored =
+        !switchingInteractiveNode &&
+            remembered != null &&
+            remembered.scope == accountScope() &&
+            remembered.epoch == sessionEpoch() &&
+            remembered.videoId == video?.summary.id &&
+            remembered.partKey == selected?.playbackKey &&
+            remembered.target == target
+        ? remembered
+        : null;
+    _activeOwner = owner;
+    // Retained pages can advance to another part/episode while hidden. Updating
+    // their source must not imply that a surface is being presented again.
+    _ownerVisible = visible;
+    if (!visible) _suspendCommentPresentation();
+    _subtitlePreference = restored?.subtitleLabel;
+    final nextIntent = _nextSourceIntent;
+    final validIntent =
+        nextIntent != null &&
+        nextIntent.scope == accountScope() &&
+        nextIntent.epoch == sessionEpoch();
+    if (nextIntent != null && !validIntent) _nextSourceIntent = null;
+    final nextPlaying =
+        nextIntent != null &&
+            validIntent &&
+            nextIntent.id == video?.summary.id &&
+            (nextIntent.cid == null || nextIntent.cid == selected?.cid)
+        ? nextIntent.playing
+        : null;
+    if (nextPlaying != null) _nextSourceIntent = null;
+    await _open(
+      video,
+      selected,
+      recommendation: recommendation ?? restored?.recommendation,
+      force: true,
+      quality:
+          restored?.quality ??
+          (sameOwner &&
+                  sameKind &&
+                  (target is! LivePlaybackTarget || contentTarget == target)
+              ? _quality
+              : null) ??
+          (target is LivePlaybackTarget
+              ? _settings.preferredLiveQuality
+              : _settings.preferredQuality),
+      liveLine: restored?.liveLine,
+      liveStream: restored?.liveStream,
+      position:
+          (switchingInteractiveNode ? Duration.zero : position) ??
+          (nextPlaying != null ? nextIntent?.position : restored?.position),
+      desiredPlaying:
+          (switchingInteractiveNode ? true : nextPlaying) ??
+          restored?.desiredPlaying ??
+          (target is LivePlaybackTarget ||
+              (sameOwner ? _desiredPlaying : _settings.autoPlay)),
+      rate:
+          restored?.rate ?? _rateMemory.rateFor(_settings.defaultPlaybackRate),
+      volume:
+          restored?.volume ?? _volumeMemory.volumeFor(_settings.defaultVolume),
+      target: target,
+      title: title,
+      voice: restored?.voice ?? const PlaybackVoice.original(),
+      audioQuality: restored?.audioQuality,
+      featuredVisit: identical(restored, featuredVisit?.checkpoint)
+          ? featuredVisit
+          : null,
+    );
+  }
+
+  Future<void> deactivate(Object owner) async {
+    if (!identical(_activeOwner, owner) || _disposed) return;
+    // Visibility owns the surface and input, not playback intent. Keep the
+    // active source running while browsing an ordinary workspace tab.
+    _captureOwner();
+    _ownerVisible = false;
+    _cancelHighEnergy();
+    _suspendCommentPresentation();
+    final generation = _generation;
+    await endTemporaryRate();
+    if (!identical(_activeOwner, owner) ||
+        generation != _generation ||
+        _disposed) {
+      return;
+    }
+    await _saveProgress();
+  }
+
+  void detach(Object owner) {
+    if (identical(_activeOwner, owner)) _captureOwner();
+    _owners.remove(owner);
+    _checkpoints.remove(owner);
+    if (_activeOwner == null) {
+      scheduleMicrotask(() {
+        if (!_disposed &&
+            !_closing &&
+            _activeOwner == null &&
+            _owners.isEmpty) {
+          _stopDetachedOwner();
+        }
+      });
+      return;
+    }
+    if (!identical(_activeOwner, owner) && _activeOwner != null) return;
+    _activeOwner = null;
+    _ownerVisible = false;
+    scheduleMicrotask(() {
+      if (!_disposed && !_closing && _activeOwner == null) {
+        _stopDetachedOwner();
+      }
+    });
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void _suspendCommentPresentation() {
+    for (final token in _segmentRequests.values) {
+      token.cancel();
+    }
+    _segmentRequests.clear();
+    _commentRefreshRequest = null;
+    _lastCommentWindow = null;
+    final snapshot = snapshots.value;
+    danmaku.sync(
+      confirmedPosition: snapshot.position,
+      playing: false,
+      buffering: snapshot.isBuffering,
+      seeking: snapshot.isSeeking,
+      rate: snapshot.rate,
+    );
+    danmaku.releaseRasterCache();
+  }
+
+  void _resumeCommentPresentation() {
+    if (!_ownerVisible || !commentsEnabled || _audioOnly) return;
+    final snapshot = snapshots.value;
+    // Hidden time is not a paused animation. Rebuild only the current media
+    // window so comments seen before hiding cannot resume with a stale age.
+    danmaku.seekConfirmed(snapshot.position);
+    _syncDanmaku(snapshot);
+    _lastCommentWindow = null;
+    _ensureComments(snapshot.position);
+  }
+
+  void _syncDanmaku(PlaybackSnapshot snapshot) {
+    danmaku.sync(
+      confirmedPosition: snapshot.position,
+      playing: !_audioOnly && snapshot.phase == PlaybackPhase.playing,
+      buffering: snapshot.isBuffering,
+      seeking: snapshot.isSeeking,
+      rate: snapshot.rate,
+    );
+  }
+
+  Future<void> open(
+    VideoDetail? video,
+    VideoPart? selected, {
+    int? quality,
+    bool force = false,
+    Duration? position,
+    bool? desiredPlaying,
+    double? rate,
+    double? volume,
+    ContentPlaybackTarget? target,
+    String? title,
+    PlaybackVoice? voice,
+    AudioQualityPreference? audioQuality,
+    int? liveLine,
+    LiveStreamPreference? liveStream,
+    RecommendationPlaybackContext? recommendation,
+  }) => _open(
+    video,
+    selected,
+    quality:
+        quality ??
+        (target is LivePlaybackTarget ? _settings.preferredLiveQuality : 80),
+    force: force,
+    position: position,
+    desiredPlaying: desiredPlaying,
+    rate: rate,
+    volume: volume,
+    target: target,
+    title: title,
+    voice: voice,
+    audioQuality: audioQuality,
+    liveLine: liveLine,
+    liveStream: liveStream,
+    recommendation: recommendation,
+  );
+
+  Future<void> _open(
+    VideoDetail? video,
+    VideoPart? selected, {
+    int quality = 80,
+    bool force = false,
+    Duration? position,
+    bool? desiredPlaying,
+    double? rate,
+    double? volume,
+    ContentPlaybackTarget? target,
+    String? title,
+    PlaybackVoice? voice,
+    AudioQualityPreference? audioQuality,
+    int? liveLine,
+    LiveStreamPreference? liveStream,
+    bool allowColorFallback = true,
+    Duration? startupBudget,
+    PlaybackMedia? retryMedia,
+    PlaybackMedia? selectedLiveMedia,
+    RecommendationPlaybackContext? recommendation,
+    _FeaturedVisit? featuredVisit,
+  }) async {
+    if (_disposed || _closing) return;
+    if (target == null && (video == null || selected == null)) return;
+    _featuredWaitingForPanel = false;
+    if (!force &&
+        _audioOnly ==
+            (_listeningMode.enabled && target is! LivePlaybackTarget) &&
+        detail?.summary.id == video?.summary.id &&
+        part?.playbackKey == selected?.playbackKey &&
+        contentTarget == target &&
+        (_resolving || (error == null && media != null))) {
+      _restoreFeaturedPresentation(video, selected, target);
+      return;
+    }
+    final openingFeatured = target == null && _isFeaturedClip(video, selected);
+    final nextFeaturedClip = openingFeatured
+        ? (video!.summary.id, selected!.cid)
+        : null;
+    if (nextFeaturedClip == null) {
+      _featuredPresentation = null;
+      _featuredSwipePreview = null;
+      unawaited(featuredStandby?.clear(owner: this));
+      _discardFeaturedPaused();
+    }
+    final outgoingClip = _featuredPlaying?.$1;
+    final canPark =
+        nextFeaturedClip != null &&
+        outgoingClip != null &&
+        nextFeaturedClip != outgoingClip &&
+        !_audioOnly &&
+        _playbackAllowed &&
+        _canParkFeaturedEngine(engine, media);
+    final featuredProfile = _featuredProfile;
+    final resumeFeaturedMedia = _usableFeaturedVisit(
+      featuredVisit,
+      featuredProfile,
+    );
+    _featuredPlaying = null;
+    final generation = ++_generation;
+    _cancelRecovery();
+    if (_interruptedGeneration != null) unawaited(_releaseAudioFocus());
+    _reopening = retryMedia != null;
+    _vodRecoveryUsed = retryMedia != null && target is! LivePlaybackTarget;
+    if (retryMedia == null) _liveReadRetries.clear();
+    final openBudget = startupBudget ?? const Duration(seconds: 35);
+    _allowColorFallback = allowColorFallback;
+    final requestedAudioOnly =
+        _listeningMode.enabled && target is! LivePlaybackTarget;
+    _audioOnly = requestedAudioOnly;
+    if (_ownsSleepTimer && target is LivePlaybackTarget) sleepTimer.cancel();
+    sleepTimer.checkDeadline();
+    // Capture source settings together; a preference change during resolution
+    // applies to the next open rather than half of this source generation.
+    final preferredCodec = allowColorFallback
+        ? _settings.preferredVideoCodec
+        : VideoCodecPreference.h264;
+    final videoDecoding = switch (_settings.videoDecoding) {
+      VideoDecodingPreference.automatic => VideoDecodingMode.automatic,
+      VideoDecodingPreference.software => VideoDecodingMode.software,
+    };
+    _sponsorCancellation?.cancel();
+    sponsorSegments = const [];
+    sponsorLoading = false;
+    sponsorMessage = null;
+    _skippedSponsors.clear();
+    _sponsorSeeking = false;
+    _sourceCancellation?.cancel();
+    _subtitleCancellation?.cancel();
+    for (final token in _segmentRequests.values) {
+      token.cancel();
+    }
+    _segmentRequests.clear();
+    _segments.clear();
+    _sentComments.clear();
+    _commentRefreshRequest = null;
+    _failedSegments.clear();
+    _prefetchFailedSegments.clear();
+    _lastCommentWindow = null;
+    final savedProgress = startupDiagnostics.measure(
+      generation,
+      PlaybackStartupStage.saveProgress,
+      _saveProgress,
+    );
+    _cancelCloudResume();
+    final resumeRevision = _resumeRevision;
+    final mediaReady = Completer<bool>();
+    final cancellation = RequestCancellation();
+    _sourceCancellation = cancellation;
+    final samePart =
+        detail?.summary.id == video?.summary.id &&
+        part?.playbackKey == selected?.playbackKey &&
+        contentTarget == target;
+    _audioQuality = audioQuality ?? (samePart ? _audioQuality : null);
+    final requestedAudioQuality = _audioQuality;
+    final requestedLiveLine = target is LivePlaybackTarget
+        ? liveLine ?? (samePart ? _liveLine : 0)
+        : 0;
+    final requestedLiveStream = target is LivePlaybackTarget
+        ? liveStream ??
+              (samePart
+                  ? _liveStreamPreference
+                  : _settings.liveStreamPreference)
+        : LiveStreamPreference.automatic;
+    _voice = target == null
+        ? voice ?? (samePart ? _voice : const PlaybackVoice.original())
+        : const PlaybackVoice.original();
+    if (!samePart) _voices = const [];
+    if (desiredPlaying != null) {
+      _desiredPlaying = desiredPlaying;
+    } else if (!samePart) {
+      _desiredPlaying = true;
+      _subtitlePreference = null;
+    }
+    if (sleepTimer.elapsed) _desiredPlaying = false;
+    final oldRate =
+        rate ??
+        (samePart && media != null
+            ? _temporaryRateOriginal ?? snapshots.value.rate
+            : _rateMemory.rateFor(_settings.defaultPlaybackRate));
+    _temporaryRateOriginal = null;
+    _temporaryRateGeneration = null;
+    _temporaryRateRevision++;
+    final oldVolume =
+        volume ??
+        (samePart && media != null
+            ? snapshots.value.volume
+            : _volumeMemory.volumeFor(_settings.defaultVolume));
+    _openingPosition = position;
+    _openingRate = oldRate;
+    _openingVolume = oldVolume;
+    _quality = quality;
+    _liveLine = requestedLiveLine;
+    _liveStreamPreference = requestedLiveStream;
+    final nextRecommendation =
+        recommendation ??
+        (detail?.summary.id == video?.summary.id ? _recommendation : null);
+    _recommendation =
+        nextRecommendation?.matches(
+              video?.summary.id.value ?? '',
+              sessionEpoch(),
+              episode: target is PgcPlaybackTarget ? target.episodeId : null,
+            ) ==
+            true
+        ? nextRecommendation
+        : null;
+    detail = video;
+    part = selected;
+    contentTarget = target;
+    contentTitle = title;
+    media = null;
+    error = null;
+    auxiliaryMessage = null;
+    subtitleTracks = const [];
+    subtitleCues = const [];
+    subtitleLoading = false;
+    subtitleMessage = null;
+    _clearTimeline();
+    selectedSubtitle = -1;
+    _scope = accountScope();
+    _epoch = sessionEpoch();
+    final sourceScope = _scope;
+    final sourceEpoch = _epoch;
+    bool isCurrent() =>
+        generation == _generation &&
+        !_disposed &&
+        !_closing &&
+        !cancellation.isCancelled &&
+        sourceScope == accountScope() &&
+        sourceEpoch == sessionEpoch();
+    _resolving = true;
+    danmaku.replaceEvents(const []);
+    _notify();
+    Duration? nativeOpenStarted;
+    PlaybackMedia? compatibilityMedia;
+    try {
+      await savedProgress;
+      if (!isCurrent()) return;
+      // Saving the previous source must finish before reading its local resume
+      // record. Release, resolution and that read otherwise share no state.
+      final scope = _scope;
+      final requestedVoice = _voice;
+      final readResume =
+          !isLive &&
+          position == null &&
+          _settings.resumePlayback &&
+          video != null &&
+          selected != null;
+      final previousEngine = engine;
+      var parked = false;
+      final stopped = startupDiagnostics.measure(
+        generation,
+        PlaybackStartupStage.stopPrevious,
+        () async {
+          if (retryMedia != null) {
+            await previousEngine.pause();
+          } else if (canPark) {
+            parked = await _parkFeaturedEngine(previousEngine, isCurrent);
+          } else {
+            await previousEngine.stop();
+          }
+        },
+      );
+      final contentResolver = contentRepository;
+      final resolution = startupDiagnostics.measure(
+        generation,
+        PlaybackStartupStage.resolve,
+        () async {
+          if (retryMedia != null) return retryMedia;
+          if (selectedLiveMedia != null) return selectedLiveMedia;
+          if (resumeFeaturedMedia) {
+            return featuredVisit!.media;
+          }
+          if (target is LivePlaybackTarget &&
+              quality == AppSettings.networkLiveQuality) {
+            quality = await defaultLiveQuality?.call() ?? 10000;
+            if (!isCurrent()) {
+              throw const AppFailure(AppFailureKind.cancelled, 'Đã hủy yêu cầu');
+            }
+            _quality = quality;
+          }
+          if (target != null) {
+            if (contentResolver == null) {
+              throw const AppFailure(AppFailureKind.playback, 'Dịch vụ phát lại nội dung chưa được định cấu hình');
+            }
+            if (target is LivePlaybackTarget &&
+                contentResolver is LiveStreamPlaybackRepository) {
+              return (contentResolver as LiveStreamPlaybackRepository)
+                  .resolveLive(
+                    target,
+                    quality: quality,
+                    preference: requestedLiveStream,
+                    cancellation: cancellation,
+                  );
+            }
+            return contentResolver.resolve(
+              target,
+              quality: quality,
+              preferredCodec: preferredCodec,
+              cancellation: cancellation,
+            );
+          } else if (video != null && selected != null) {
+            final resolver = repository;
+            if (!requestedVoice.isOriginal &&
+                resolver is VoicePlaybackRepository) {
+              return (resolver as VoicePlaybackRepository).resolveVoice(
+                video.summary.id,
+                selected.cid,
+                voice: requestedVoice,
+                quality: quality,
+                preferredCodec: preferredCodec,
+                cancellation: cancellation,
+              );
+            } else {
+              return repository.resolve(
+                video.summary.id,
+                selected.cid,
+                quality: quality,
+                preferredCodec: preferredCodec,
+                cancellation: cancellation,
+              );
+            }
+          } else {
+            throw const AppFailure(AppFailureKind.playback, 'Thiếu nội dung để phát');
+          }
+        },
+      );
+      // Resolution initializes the repository's source context synchronously.
+      // Fetch the preview index alongside it, without delaying playback.
+      unawaited(ensureStoryboard());
+      Duration? localResume;
+      late final PlaybackMedia resolved;
+      // Attach handlers to every operation immediately, and settle all of them
+      // even on error. No new native source can open before release finishes.
+      await Future.wait<void>([
+        stopped,
+        resolution.then<void>((value) {
+          resolved = requestedAudioQuality == null
+              ? value
+              : value.selectAudioQuality(requestedAudioQuality);
+          compatibilityMedia = resolved;
+        }),
+        if (readResume)
+          startupDiagnostics
+              .measure(
+                generation,
+                PlaybackStartupStage.localResumeRead,
+                () => progress.read(scope, video.summary.id, selected.cid),
+              )
+              .then<void>((value) {
+                localResume = value;
+              }),
+      ]);
+      if (!isCurrent()) return;
+      // A user may enable resume while resolution is pending. Preserve that
+      // intent without treating an unread local record as a cache miss.
+      if (!readResume &&
+          !isLive &&
+          position == null &&
+          _settings.resumePlayback &&
+          video != null &&
+          selected != null) {
+        localResume = await startupDiagnostics.measure(
+          generation,
+          PlaybackStartupStage.localResumeRead,
+          () => progress.read(scope, video.summary.id, selected.cid),
+        );
+        if (!isCurrent()) return;
+      }
+      final resume = isLive
+          ? Duration.zero
+          : position ??
+                (_settings.resumePlayback && video != null && selected != null
+                    ? _resumePosition(
+                        localResume,
+                        resolved.duration,
+                        generation,
+                        cancellation,
+                        mediaReady.future,
+                        resumeRevision,
+                      )
+                    : Duration.zero);
+      if (!isCurrent()) return;
+      _openingPosition = resume;
+      selectSource() => selectPlaybackSource(
+        resolved,
+        requestedAudioOnly: requestedAudioOnly,
+        isLive: isLive,
+        requestedLiveLine: requestedLiveLine,
+        useVodBackup: _vodRecoveryUsed,
+      );
+      final (:source, :liveLineIndex, :hasVodBackup) = selectSource();
+      final canSwitchRoute = hasVodBackup && target is! OfflinePlaybackTarget;
+      late final AndroidAudioOutput openedAudioOutput;
+      late final PlaybackCacheLimits openedCacheLimits;
+      Future<void> openSource() async {
+        if (!isCurrent()) return;
+        var playLive =
+            isLive &&
+            _playbackAllowed &&
+            _desiredPlaying &&
+            !sleepTimer.elapsed;
+        if (playLive && audioFocus != null) {
+          playLive = await _requestAudioFocus(generation);
+          if (!isCurrent()) return;
+        }
+        if (isLive) _openingLiveGeneration = generation;
+        openedAudioOutput = _settings.androidAudioOutput;
+        openedCacheLimits = _settings.playbackCacheLimits(live: isLive);
+        OpenOptions optionsFor(Duration budget) => OpenOptions(
+          startPosition: resume,
+          play:
+              playLive &&
+              _playbackAllowed &&
+              _desiredPlaying &&
+              !sleepTimer.elapsed,
+          rate: isLive ? 1 : oldRate,
+          volume: openingFeatured
+              ? _featuredOpeningVolume
+              : _tabMuted
+              ? 0
+              : oldVolume,
+          audioGainDb: _audioGainFor(resolved),
+          videoDecoding: videoDecoding,
+          androidVideoOutput: switch (_settings.androidVideoOutput) {
+            AndroidVideoOutputPreference.renderedTexture =>
+              AndroidVideoOutputMode.renderedTexture,
+            AndroidVideoOutputPreference.directTexture =>
+              AndroidVideoOutputMode.directTexture,
+          },
+          openTimeout: budget,
+          hasNetworkAlternative: canSwitchRoute && !_vodRecoveryUsed,
+          androidAudioOutput: openedAudioOutput,
+          cacheLimits: openedCacheLimits,
+          retainPresentation: retryMedia != null,
+        );
+        Duration remainingBudget() {
+          final remaining =
+              openBudget -
+              ((startupNow?.call() ?? _clock.elapsed) - nativeOpenStarted!);
+          if (remaining > Duration.zero) return remaining;
+          throw const AppFailure(AppFailureKind.playback, 'Mở thời gian chờ phương tiện');
+        }
+
+        if (openingFeatured && _featuredDolby(resolved)) {
+          _discardFeaturedPaused();
+          await featuredStandby?.clear(owner: this).timeout(remainingBudget());
+          if (parked && isCurrent()) await previousEngine.stop();
+          parked = false;
+          if (!isCurrent()) return;
+        }
+        if (_featuredOwner != null &&
+            video != null &&
+            selected != null &&
+            target == null &&
+            !requestedAudioOnly &&
+            (requestedVoice.isOriginal || resumeFeaturedMedia) &&
+            retryMedia == null &&
+            await _useFeaturedEngine(
+              video.summary.id,
+              selected.cid,
+              source,
+              optionsFor(remainingBudget()),
+              cancellation,
+              isCurrent,
+              remainingBudget: remainingBudget,
+              park: parked ? outgoingClip : null,
+              useVisited: resumeFeaturedMedia,
+            )) {
+          return;
+        }
+        if (openingFeatured) {
+          // A speculative decoder whose source failed validation can still
+          // be releasing its texture and audio output.
+          await featuredStandby?.clear(owner: this).timeout(remainingBudget());
+          await _retiringEngine?.timeout(remainingBudget());
+        }
+        if (parked && isCurrent() && identical(engine, previousEngine)) {
+          await _openWithFeaturedEngine(
+            previousEngine,
+            outgoingClip!,
+            isCurrent,
+            remainingBudget,
+          );
+        }
+        if (!isCurrent()) return;
+        if (nextFeaturedClip != null) {
+          _markFeaturedPresentation(nextFeaturedClip, engine);
+          _notify();
+        }
+        try {
+          await engine.open(
+            source,
+            optionsFor(openingFeatured ? remainingBudget() : openBudget),
+          );
+        } on PlayerFailure catch (failure) {
+          if (isCurrent() &&
+              canSwitchRoute &&
+              !_vodRecoveryUsed &&
+              failure.kind == PlayerFailureKind.networkOpen) {
+            _vodRecoveryUsed = true;
+            await engine.open(
+              selectSource().source,
+              optionsFor(remainingBudget()),
+            );
+            return;
+          }
+          if (!isCurrent() ||
+              _featuredPaused == null ||
+              (failure.kind != PlayerFailureKind.nativePlayback &&
+                  failure.kind != PlayerFailureKind.audioOutput)) {
+            rethrow;
+          }
+          // A device can have fewer decoder/audio-output slots than expected.
+          _discardFeaturedPaused();
+          await _retiringEngine?.timeout(remainingBudget());
+          await featuredStandby?.clear(owner: this).timeout(remainingBudget());
+          if (!isCurrent()) rethrow;
+          await engine.open(source, optionsFor(remainingBudget()));
+        }
+      }
+
+      nativeOpenStarted = startupNow?.call() ?? _clock.elapsed;
+      final previews = cardPreviews;
+      await startupDiagnostics.measure(
+        generation,
+        PlaybackStartupStage.nativeOpen,
+        previews == null || requestedAudioOnly
+            ? openSource
+            : () => previews.openForeground(
+                openSource,
+                releaseTimeout: openBudget,
+              ),
+      );
+      if (!isCurrent()) return;
+      media = resolved;
+      if (requestedAudioQuality != null &&
+          resolved.audioTracks.isNotEmpty &&
+          resolved.audioQuality != requestedAudioQuality) {
+        auxiliaryMessage = 'Chất lượng âm thanh đã chọn hiện không khả dụng, bản âm thanh có sẵn đã được sử dụng';
+      }
+      if (isLive) {
+        _liveLine = liveLineIndex;
+        if (!requestedLiveStream.isAutomatic &&
+            resolved.liveStream != null &&
+            resolved.liveStream != requestedLiveStream) {
+          auxiliaryMessage = 'Luồng trực tiếp ưa thích không có sẵn trong phòng hiện tại, các kết hợp có sẵn đã được sử dụng';
+        }
+        if (samePart && quality != 0 && resolved.quality != quality) {
+          auxiliaryMessage =
+              'Định nghĩa này hiện không có sẵn và đã được chuyển sang ${resolved.qualityLabels[resolved.quality] ?? resolved.quality}';
+        } else if (requestedLiveLine != liveLineIndex) {
+          auxiliaryMessage = 'Đường dây phát sóng trực tiếp đã chọn không khả dụng và đã được chuyển sang ${liveLineLabel(liveLineIndex)}';
+        }
+      }
+      if (target == null) {
+        _voice = resolved.voice;
+        _voices = resolved.voices;
+      }
+      _mediaGeneration = generation;
+      _resolving = false;
+      _finishFeaturedSwipePreview(nextFeaturedClip);
+      _prepareFeaturedNeighbor();
+      final cacheLimits = _settings.playbackCacheLimits(live: isLive);
+      if (openedAudioOutput != _settings.androidAudioOutput) {
+        await _applyAndroidAudioOutput(_settings.androidAudioOutput);
+        if (!isCurrent()) return;
+      }
+      if (cacheLimits != openedCacheLimits) {
+        await _applyCacheLimits(cacheLimits);
+        if (!isCurrent()) return;
+      }
+      // Settings may have changed while the native source was opening.
+      // Apply the latest mode before restoring the user's play intent.
+      await _applyAudioGain();
+      if (!isCurrent()) return;
+      danmaku.seekConfirmed(engine.currentSnapshot.position);
+      await startupDiagnostics.measure(
+        generation,
+        PlaybackStartupStage.playAndAudioReady,
+        _syncPlayback,
+      );
+      if (!isCurrent()) return;
+      _reportProgress();
+      if (nextFeaturedClip != null && _featuredOwner != null) {
+        _featuredPlaying = (nextFeaturedClip, featuredProfile);
+        _captureOwner();
+      }
+      _notify();
+      mediaReady.complete(true);
+      _ensureComments(engine.currentSnapshot.position);
+      if (!isLive && video != null && selected != null) {
+        unawaited(
+          _loadSubtitleTracks(generation, video, selected, cancellation),
+        );
+      }
+      unawaited(_loadSponsorSegments());
+    } on AppFailure catch (failure) {
+      if (isCurrent() && failure.kind != AppFailureKind.cancelled) {
+        error = failure.message;
+        _resolving = false;
+        _notify();
+      }
+    } on PlayerFailure catch (failure) {
+      if (isCurrent()) {
+        if (resumeFeaturedMedia && nextFeaturedClip != null) {
+          _featuredVisits.remove(nextFeaturedClip);
+          if (_featuredPaused?.clip == nextFeaturedClip) {
+            _discardFeaturedPaused();
+          }
+          final remaining =
+              openBudget -
+              ((startupNow?.call() ?? _clock.elapsed) -
+                  (nativeOpenStarted ?? Duration.zero));
+          if (remaining > Duration.zero) {
+            await _open(
+              video,
+              selected,
+              quality: quality,
+              force: true,
+              position: _openingPosition,
+              desiredPlaying: _desiredPlaying,
+              rate: _openingRate,
+              volume: _openingVolume,
+              target: target,
+              title: title,
+              voice: _voice,
+              audioQuality: requestedAudioQuality,
+              startupBudget: remaining,
+              allowColorFallback: allowColorFallback,
+              recommendation: recommendation,
+            );
+            return;
+          }
+        }
+        if (failure.kind == PlayerFailureKind.unsupportedVideoColor &&
+            allowColorFallback &&
+            !isLive &&
+            target is! OfflinePlaybackTarget) {
+          final original = compatibilityMedia;
+          final candidates =
+              original?.qualities
+                  .where(
+                    (candidate) =>
+                        candidate != 126 &&
+                        candidate > 0 &&
+                        candidate <= original.quality,
+                  )
+                  .toList()
+                ?..sort((a, b) => b.compareTo(a));
+          final fallbackQuality =
+              candidates?.firstOrNull ?? (quality < 80 ? quality : 80);
+          final remaining =
+              openBudget -
+              ((startupNow?.call() ?? _clock.elapsed) -
+                  (nativeOpenStarted ?? Duration.zero));
+          if (remaining <= Duration.zero) {
+            error = failure.message;
+            _resolving = false;
+            _notify();
+            return;
+          }
+          final fallbackGeneration = _generation + 1;
+          await _open(
+            video,
+            selected,
+            quality: fallbackQuality,
+            force: true,
+            position: _openingPosition ?? position,
+            desiredPlaying: _desiredPlaying,
+            rate: _openingRate,
+            volume: _openingVolume,
+            target: target,
+            title: title,
+            voice: _voice,
+            audioQuality: requestedAudioQuality,
+            allowColorFallback: false,
+            startupBudget: remaining,
+          );
+          if (!_disposed &&
+              _generation == fallbackGeneration &&
+              error == null) {
+            auxiliaryMessage = 'Thiết bị hiện tại không thể hiển thị chính xác định dạng video đã chọn, luồng video tương thích đã được sử dụng';
+            _notify();
+          }
+          return;
+        }
+        error = failure.kind == PlayerFailureKind.unsupportedVideoColor
+            ? target is OfflinePlaybackTarget
+                  ? 'Thiết bị hiện tại không thể hiển thị chính xác định dạng Dolby Vision của video ngoại tuyến này.'
+                  : 'Thiết bị hiện tại không thể hiển thị chính xác định dạng video này và chưa nhận được luồng video tương thích.'
+            : contentTarget is OfflinePlaybackTarget &&
+                  failure.kind != PlayerFailureKind.audioOutput
+            ? 'Không thể phát video cục bộ, tệp có thể không được giải mã hoặc không thể truy cập được nữa'
+            : failure.message;
+        _resolving = false;
+        // A reconnect can itself reach EOF before the first frame. Each such
+        // open goes through the same rolling live-read budget.
+        if (retryMedia == null ||
+            failure.kind == PlayerFailureKind.liveReadTerminated) {
+          _scheduleNetworkRetry(
+            failure.kind,
+            failure.generation,
+            compatibilityMedia,
+          );
+        }
+        _notify();
+      }
+    } catch (_) {
+      if (isCurrent()) {
+        error = contentTarget is OfflinePlaybackTarget
+            ? 'Không thể mở video cục bộ, vui lòng xác nhận rằng tệp tồn tại và định dạng được hỗ trợ'
+            : 'Chuẩn bị phát lại không thành công, vui lòng kiểm tra mạng và thử lại';
+        _resolving = false;
+        _notify();
+      }
+    } finally {
+      if (_openingLiveGeneration == generation) _openingLiveGeneration = null;
+      if (isCurrent()) _finishFeaturedSwipePreview(nextFeaturedClip);
+      if (isCurrent() &&
+          (error != null || !_desiredPlaying) &&
+          _interruptedGeneration == null) {
+        unawaited(_releaseAudioFocus());
+      }
+      if (isCurrent() && _reopening) {
+        _reopening = false;
+        _notify();
+      }
+      if (!mediaReady.isCompleted) mediaReady.complete(false);
+    }
+  }
+
+  void _onSnapshot(PlaybackSnapshot value) {
+    if (_disposed || value.generation != engine.currentSnapshot.generation) {
+      return;
+    }
+    sleepTimer.checkDeadline();
+    final previous = snapshots.value;
+    final previousPhase = previous.phase;
+    final enteredEnded =
+        value.phase == PlaybackPhase.ended &&
+        snapshots.value.phase != PlaybackPhase.ended;
+    snapshots.value = value;
+    if (previous.duration != value.duration && value.duration > Duration.zero) {
+      unawaited(ensureHighEnergy());
+    }
+    if (enteredEnded && !_resolving) {
+      // Both a disconnected live reader and a finished broadcast can deliver
+      // a plain EOF. The room status distinguishes them for every live format.
+      final recovering =
+          isLive &&
+          isRoomLive != null &&
+          _scheduleNetworkRetry(
+            PlayerFailureKind.liveReadTerminated,
+            value.generation,
+            media,
+          );
+      if (!recovering) {
+        _desiredPlaying = false;
+        unawaited(_releaseAudioFocus());
+      }
+    }
+    if (_ownerVisible &&
+        commentsEnabled &&
+        (previous.position != value.position ||
+            previous.phase != value.phase ||
+            previous.isBuffering != value.isBuffering ||
+            previous.isSeeking != value.isSeeking ||
+            previous.rate != value.rate ||
+            previous.generation != value.generation)) {
+      _syncDanmaku(value);
+    }
+    if (!_resolving && media != null) {
+      if (value.phase == PlaybackPhase.playing ||
+          enteredEnded ||
+          value.phase == PlaybackPhase.paused &&
+              previousPhase == PlaybackPhase.playing) {
+        _reportProgress(
+          force: enteredEnded || value.phase == PlaybackPhase.paused,
+        );
+      }
+      _ensureComments(value.position);
+      _maybeSkipSponsor();
+      if (_clock.elapsed - _lastSaved >= const Duration(seconds: 5)) {
+        _lastSaved = _clock.elapsed;
+        unawaited(_saveProgress(report: false));
+      }
+      if (enteredEnded) unawaited(_saveProgress(report: false));
+    }
+  }
+
+  Future<void> _saveProgress({bool report = true}) async {
+    // A temporary start-at-zero position must not replace the resume record.
+    if (_cloudResumeCancellation != null) return;
+    if (report) _reportProgress(force: true);
+    final generation = _generation;
+    final video = detail;
+    final selected = part;
+    final snapshot = snapshots.value;
+    final scope = _scope;
+    if (isLive ||
+        video == null ||
+        selected == null ||
+        media == null ||
+        snapshot.duration <= Duration.zero) {
+      return;
+    }
+    try {
+      await progress.write(
+        scope,
+        video.summary,
+        selected,
+        snapshot.position,
+        snapshot.duration,
+        episodeId: switch (contentTarget) {
+          PgcPlaybackTarget(:final episodeId) => episodeId,
+          OfflinePlaybackTarget(:final episodeId) => episodeId,
+          _ => null,
+        },
+      );
+    } catch (_) {
+      if (generation == _generation && !_closing) {
+        auxiliaryMessage = 'Không lưu được tiến trình cục bộ, lần này vẫn có thể tiếp tục phát lại';
+        _notify();
+      }
+    }
+  }
+
+  PlaybackHistoryTarget? get _historyTarget {
+    final video = detail;
+    final selected = part;
+    if (isLive ||
+        contentTarget is OfflinePlaybackTarget ||
+        (contentTarget is CoursePlaybackTarget && video?.aid == null) ||
+        video == null ||
+        selected == null ||
+        !video.summary.id.isValid ||
+        !RegExp(r'^[1-9][0-9]*$').hasMatch(selected.cid)) {
+      return null;
+    }
+    return PlaybackHistoryTarget(
+      video.summary.id,
+      selected.cid,
+      courseAid: contentTarget is CoursePlaybackTarget ? video.aid : null,
+      episodeId: switch (contentTarget) {
+        PgcPlaybackTarget(:final episodeId) ||
+        CoursePlaybackTarget(:final episodeId) => episodeId,
+        _ => null,
+      },
+      seasonId: switch (contentTarget) {
+        PgcPlaybackTarget(:final seasonId) => seasonId,
+        CoursePlaybackTarget(:final seasonId) => seasonId,
+        _ => null,
+      },
+    );
+  }
+
+  Duration _resumePosition(
+    Duration? local,
+    Duration duration,
+    int generation,
+    RequestCancellation cancellation,
+    Future<bool> mediaReady,
+    int resumeRevision,
+  ) {
+    final scope = _scope;
+    final epoch = _epoch;
+    if (local != null) return local;
+    if (generation != _generation ||
+        cancellation.isCancelled ||
+        scope != accountScope() ||
+        epoch != sessionEpoch()) {
+      return Duration.zero;
+    }
+    final history = historyRepository;
+    final target = _historyTarget;
+    if (history == null ||
+        target == null ||
+        !scope.startsWith('user:') ||
+        !_settings.resumePlayback ||
+        resumeRevision != _resumeRevision) {
+      return Duration.zero;
+    }
+    final cloudCancellation = RequestCancellation();
+    cancellation.onCancel(cloudCancellation.cancel);
+    _cloudResumeCancellation = cloudCancellation;
+    unawaited(
+      _resumeFromCloud(
+        history,
+        target,
+        duration,
+        generation,
+        scope,
+        epoch,
+        cloudCancellation,
+        mediaReady,
+        resumeRevision,
+      ),
+    );
+    return Duration.zero;
+  }
+
+  void _cancelCloudResume() {
+    _resumeRevision++;
+    _cloudResumeCancellation?.cancel();
+    _cloudResumeCancellation = null;
+  }
+
+  Future<void> _resumeFromCloud(
+    PlaybackHistoryRepository history,
+    PlaybackHistoryTarget target,
+    Duration duration,
+    int generation,
+    String scope,
+    int epoch,
+    RequestCancellation cancellation,
+    Future<bool> mediaReady,
+    int resumeRevision,
+  ) async {
+    bool current() =>
+        !_disposed &&
+        !_closing &&
+        generation == _generation &&
+        scope == accountScope() &&
+        epoch == sessionEpoch() &&
+        _settings.resumePlayback &&
+        resumeRevision == _resumeRevision &&
+        !cancellation.isCancelled &&
+        identical(_cloudResumeCancellation, cancellation);
+    try {
+      final remote = await history.read(
+        target,
+        scope: scope,
+        cancellation: cancellation,
+      );
+      if (!current() ||
+          remote == null ||
+          remote <= Duration.zero ||
+          duration > Duration.zero &&
+              remote >= duration - const Duration(seconds: 5)) {
+        return;
+      }
+      if (!await mediaReady ||
+          !current() ||
+          _mediaGeneration != generation ||
+          media == null ||
+          error != null ||
+          snapshots.value.phase == PlaybackPhase.ended ||
+          remote <= snapshots.value.position) {
+        return;
+      }
+      final confirmedDuration = snapshots.value.duration;
+      if (confirmedDuration > Duration.zero &&
+          remote >= confirmedDuration - const Duration(seconds: 5)) {
+        return;
+      }
+      // Seeking preserves the latest play/pause intent. Manual seeks cancel
+      // this request before entering the engine's serial command queue.
+      await engine.seek(remote);
+      if (!current()) return;
+      danmaku.seekConfirmed(engine.currentSnapshot.position);
+      _lastCommentWindow = null;
+      _ensureComments(engine.currentSnapshot.position);
+    } on AppFailure catch (failure) {
+      if (current() && failure.kind != AppFailureKind.cancelled) {
+        auxiliaryMessage = 'Không đọc được tiến trình từ đám mây, lần này hãy phát lại từ đầu';
+      }
+    } on PlayerFailure {
+      if (current()) auxiliaryMessage = 'Định vị nối lại đám mây không thành công, hãy tiếp tục phát lại hiện tại';
+    } catch (_) {
+      if (current()) auxiliaryMessage = 'Không đọc được tiến trình từ đám mây, lần này hãy phát lại từ đầu';
+    } finally {
+      if (identical(_cloudResumeCancellation, cancellation)) {
+        final stillCurrent = current();
+        _cloudResumeCancellation = null;
+        if (stillCurrent) {
+          _reportProgress();
+          if (media != null) unawaited(_saveProgress(report: false));
+          _notify();
+        }
+      }
+    }
+  }
+
+  void _reportProgress({bool force = false}) {
+    final target = _historyTarget;
+    final snapshot = snapshots.value;
+    if (target == null ||
+        media == null ||
+        snapshot.duration <= Duration.zero ||
+        _resolving ||
+        _cloudResumeCancellation != null ||
+        snapshot.isSeeking ||
+        _epoch != sessionEpoch() ||
+        _scope != accountScope()) {
+      if (_epoch != sessionEpoch() || _scope != accountScope()) {
+        _historyReporter?.clear();
+      }
+      return;
+    }
+    _historyReporter?.submit(
+      PlaybackHistoryRecord(
+        target: target,
+        position: snapshot.position,
+        duration: snapshot.duration,
+        completed: snapshot.phase == PlaybackPhase.ended,
+        recommendation:
+            _recommendation?.matches(
+                  target.video.value,
+                  _epoch,
+                  episode: target.episodeId,
+                ) ==
+                true
+            ? _recommendation
+            : null,
+      ),
+      scope: _scope,
+      epoch: _epoch,
+      generation: _mediaGeneration,
+      force: force,
+    );
+  }
+
+  /// Applies this page's settings without changing another page's engine.
+  void configureSettings(AppSettings settings) {
+    if (settings.playbackMode != _settings.playbackMode) {
+      _playbackModeRevision++;
+      if (_automaticRepeat != null) {
+        _automaticRepeat = null;
+        _desiredPlaying = false;
+      }
+    }
+    final previous = _settings;
+    final previousFeaturedProfile = _featuredProfile;
+    _settings = settings.normalized();
+    final preparationChanged =
+        previousFeaturedProfile != _featuredProfile ||
+        previous.resumePlayback != _settings.resumePlayback ||
+        previous.audioNormalization != _settings.audioNormalization ||
+        previous.defaultPlaybackRate != _settings.defaultPlaybackRate ||
+        previous.rememberPlaybackRate != _settings.rememberPlaybackRate;
+    if (preparationChanged) {
+      unawaited(featuredStandby?.clear(owner: this));
+      _discardFeaturedPaused();
+      _discardFeaturedClaimed();
+    }
+    _rateMemory.configure(enabled: _settings.rememberPlaybackRate);
+    if (preparationChanged) _prepareFeaturedNeighbor();
+    _syncFeaturedSwipePreview();
+    if (previous.danmakuSendStyle != _settings.danmakuSendStyle) {
+      setDanmakuSendStyle(_settings.danmakuSendStyle);
+    }
+    _volumeMemory.configure(
+      enabled: _settings.rememberVolumeGlobally,
+      defaultVolume: _settings.defaultVolume,
+    );
+    if (_settings.navigationMode == WorkspaceNavigationMode.multipleTabs) {
+      _navigationCheckpoints.clear();
+    }
+    if (!_settings.highEnergyProgressEnabled) {
+      _cancelHighEnergy();
+      highEnergy.value = null;
+      _highEnergyRequested = false;
+    } else if (!previous.highEnergyProgressEnabled) {
+      unawaited(ensureHighEnergy());
+    }
+    if (!_settings.resumePlayback) _cancelCloudResume();
+    final presentationChanged =
+        !_commentsConfigured ||
+        _commentPresentationSettings(previous) !=
+            _commentPresentationSettings(_settings);
+    final windowChanged =
+        !_commentsConfigured ||
+        previous.danmakuOffset != _settings.danmakuOffset ||
+        previous.danmakuSpeed != _settings.danmakuSpeed ||
+        previous.danmakuFontScale != _settings.danmakuFontScale ||
+        previous.danmakuScrollEnabled != _settings.danmakuScrollEnabled ||
+        previous.danmakuTopEnabled != _settings.danmakuTopEnabled ||
+        previous.danmakuBottomEnabled != _settings.danmakuBottomEnabled ||
+        previous.danmakuBlockColored != _settings.danmakuBlockColored ||
+        previous.danmakuShowVip != _settings.danmakuShowVip ||
+        previous.danmakuMinimumWeight != _settings.danmakuMinimumWeight ||
+        previous.danmakuMaxPerSecond != _settings.danmakuMaxPerSecond ||
+        !listEquals(
+          previous.danmakuBlockedWords,
+          _settings.danmakuBlockedWords,
+        );
+    _commentsConfigured = true;
+    if (presentationChanged) {
+      danmaku.configure(
+        area: _settings.danmakuArea,
+        speed: _settings.danmakuSpeed,
+        topInset: _settings.danmakuTopMargin,
+        lineSpacing: _settings.danmakuLineSpacing,
+        offset: _settings.danmakuOffset,
+        mergeDuplicates: _settings.danmakuMergeDuplicates,
+        maxOnScreen: _settings.danmakuMaxOnScreen,
+        textStyle: DanmakuTextStyle(
+          fontFamily: _settings.danmakuFontFamily,
+          bold: _settings.danmakuBold,
+          effect: switch (_settings.danmakuStyle) {
+            DanmakuStylePreference.shadow => DanmakuTextEffect.shadow,
+            DanmakuStylePreference.stroke => DanmakuTextEffect.stroke,
+            DanmakuStylePreference.plain => DanmakuTextEffect.plain,
+          },
+        ),
+      );
+    }
+    if (windowChanged) _lastCommentWindow = null;
+    configureComments(
+      enabled: _settings.danmakuEnabled,
+      fontScale: _settings.danmakuFontScale,
+    );
+    if (windowChanged) {
+      _ensureComments(snapshots.value.position);
+    }
+    if (media != null) {
+      final cacheLimits = _settings.playbackCacheLimits(live: isLive);
+      if (!_resolving &&
+          cacheLimits != previous.playbackCacheLimits(live: isLive)) {
+        unawaited(_applyCacheLimits(cacheLimits));
+      }
+      if (!_resolving &&
+          previous.androidAudioOutput != _settings.androidAudioOutput) {
+        unawaited(_applyAndroidAudioOutput(_settings.androidAudioOutput));
+      }
+      if (previous.audioNormalization != _settings.audioNormalization) {
+        unawaited(_applyAudioGain());
+      }
+      if (previous.defaultPlaybackRate != _settings.defaultPlaybackRate) {
+        unawaited(
+          _applyRate(_rateMemory.rateFor(_settings.defaultPlaybackRate)),
+        );
+      }
+      if (!_tabMuted &&
+          !_settings.rememberVolumeGlobally &&
+          previous.defaultVolume != _settings.defaultVolume) {
+        unawaited(
+          _applyVolume(_volumeMemory.volumeFor(_settings.defaultVolume)),
+        );
+      }
+      if (previous.subtitlesEnabled != _settings.subtitlesEnabled) {
+        unawaited(
+          selectSubtitle(
+            _settings.subtitlesEnabled && subtitleTracks.isNotEmpty ? 0 : -1,
+          ),
+        );
+      }
+      if (previous.autoSkipPgcIntroOutro != _settings.autoSkipPgcIntroOutro ||
+          previous.sponsorBlockMode != _settings.sponsorBlockMode ||
+          previous.sponsorBlockCategories.join(',') !=
+              _settings.sponsorBlockCategories.join(',')) {
+        unawaited(_loadSponsorSegments());
+      }
+    }
+    if (!listEquals(previous.playbackRates, _settings.playbackRates)) {
+      notifyListeners();
+    }
+  }
+
+  Object _commentPresentationSettings(AppSettings settings) => (
+    settings.danmakuArea,
+    settings.danmakuSpeed,
+    settings.danmakuTopMargin,
+    settings.danmakuLineSpacing,
+    settings.danmakuOffset,
+    settings.danmakuMergeDuplicates,
+    settings.danmakuMaxOnScreen,
+    settings.danmakuFontFamily,
+    settings.danmakuBold,
+    settings.danmakuStyle,
+  );
+
+  Future<void> _loadSponsorSegments() async {
+    _sponsorCancellation?.cancel();
+    _setSponsorSegments(const []);
+    sponsorMessage = null;
+    sponsorLoading = false;
+    _maybeSkipSponsor();
+    final repository = sponsorRepository;
+    final video = detail;
+    final selected = part;
+    if ((contentTarget != null && contentTarget is! PgcPlaybackTarget) ||
+        _settings.sponsorBlockMode == SponsorBlockMode.disabled ||
+        repository == null ||
+        video == null ||
+        selected == null ||
+        media == null) {
+      _notify();
+      return;
+    }
+    final generation = _generation;
+    final token = RequestCancellation();
+    _sponsorCancellation = token;
+    sponsorLoading = true;
+    _notify();
+    try {
+      final result = await repository.segments(
+        video.summary.id,
+        selected.cid,
+        categories: _settings.sponsorBlockCategories,
+        cancellation: token,
+      );
+      if (_disposed || token.isCancelled || generation != _generation) return;
+      _setSponsorSegments(result);
+      _maybeSkipSponsor();
+      sponsorMessage = sponsorSegments.isEmpty ? 'Video hiện tại không có phân đoạn nào có thể bỏ qua' : null;
+    } catch (_) {
+      if (_disposed || token.isCancelled || generation != _generation) return;
+      sponsorMessage = 'Trợ lý trên không tạm thời không khả dụng và việc phát lại video không bị ảnh hưởng.';
+    } finally {
+      if (!_disposed &&
+          identical(_sponsorCancellation, token) &&
+          generation == _generation) {
+        sponsorLoading = false;
+        _notify();
+      }
+    }
+  }
+
+  void _setSponsorSegments(List<SponsorSegment> community) {
+    final duration = media?.duration ?? Duration.zero;
+    final official = contentTarget is PgcPlaybackTarget
+        ? (media?.pgcSkipSegments ?? const <SponsorSegment>[])
+              .where(
+                (segment) =>
+                    segment.isOfficial &&
+                    segment.matches(duration) &&
+                    (_settings.autoSkipPgcIntroOutro ||
+                        _settings.sponsorBlockMode !=
+                                SponsorBlockMode.disabled &&
+                            _settings.sponsorBlockCategories.contains(
+                              segment.category,
+                            )),
+              )
+              .take(64)
+              .toList()
+        : const <SponsorSegment>[];
+    final officialCategories = official
+        .map((segment) => segment.category)
+        .toSet();
+    sponsorSegments = List.unmodifiable([
+      ...official,
+      if (_settings.sponsorBlockMode != SponsorBlockMode.disabled)
+        ...community
+            .where(
+              (segment) =>
+                  !segment.isOfficial &&
+                  segment.matches(duration) &&
+                  _settings.sponsorBlockCategories.contains(segment.category) &&
+                  !officialCategories.contains(segment.category),
+            )
+            .take(512),
+    ]);
+  }
+
+  bool _isAutomaticSponsor(SponsorSegment segment) =>
+      segment.isOfficial && _settings.autoSkipPgcIntroOutro ||
+      _settings.sponsorBlockMode == SponsorBlockMode.automatic &&
+          _settings.sponsorBlockCategories.contains(segment.category);
+
+  void _maybeSkipSponsor() {
+    final sponsor = currentSponsor;
+    if (sponsor == null ||
+        !_isAutomaticSponsor(sponsor) ||
+        _resolving ||
+        media == null ||
+        _skippedSponsors.contains(sponsor.id) ||
+        _sponsorSeeking) {
+      return;
+    }
+    final sourceGeneration = _generation;
+    // Native adapters may emit synchronously inside seek. Recheck the source,
+    // account and user intent after the current position event finishes.
+    scheduleMicrotask(() {
+      final snapshot = snapshots.value;
+      if (!_disposed &&
+          !_closing &&
+          !_resolving &&
+          _playbackAllowed &&
+          _desiredPlaying &&
+          _scope == accountScope() &&
+          _epoch == sessionEpoch() &&
+          sourceGeneration == _generation &&
+          identical(currentSponsor, sponsor) &&
+          _isAutomaticSponsor(sponsor) &&
+          !_skippedSponsors.contains(sponsor.id) &&
+          !_sponsorSeeking &&
+          snapshot.phase == PlaybackPhase.playing &&
+          !snapshot.isSeeking &&
+          !snapshot.isBuffering) {
+        unawaited(skipSponsor(sponsor));
+      }
+    });
+  }
+
+  Future<void> skipSponsor(SponsorSegment segment) async {
+    final generation = _generation;
+    if (_disposed ||
+        _resolving ||
+        (!_ownerVisible && !_isAutomaticSponsor(segment)) ||
+        _scope != accountScope() ||
+        _epoch != sessionEpoch() ||
+        _sponsorSeeking ||
+        !sponsorSegments.contains(segment) ||
+        !segment.matches(snapshots.value.duration)) {
+      return;
+    }
+    _skippedSponsors.add(segment.id);
+    _cancelCloudResume();
+    _sponsorSeeking = true;
+    try {
+      await engine.seek(segment.end);
+      if (_disposed || generation != _generation) return;
+      danmaku.seekConfirmed(engine.currentSnapshot.position);
+      _lastCommentWindow = null;
+      _ensureComments(engine.currentSnapshot.position);
+      sponsorMessage = '${sponsorCategoryLabel(segment.category)} bị bỏ qua';
+      _notify();
+    } on PlayerFailure {
+      if (generation == _generation && !_disposed) {
+        sponsorMessage = 'Bỏ qua thất bại, bạn có thể điều chỉnh tiến trình theo cách thủ công';
+        _notify();
+      }
+    } finally {
+      if (generation == _generation) _sponsorSeeking = false;
+    }
+  }
+
+  void configureComments({required bool enabled, required double fontScale}) {
+    final wasEnabled = commentsEnabled;
+    final changed = commentsEnabled != enabled || commentFontScale != fontScale;
+    commentsEnabled = enabled;
+    commentFontScale = fontScale;
+    if (changed) {
+      _lastCommentWindow = null;
+      if (!enabled) {
+        _suspendCommentPresentation();
+      } else if (!wasEnabled) {
+        _resumeCommentPresentation();
+      } else {
+        _ensureComments(snapshots.value.position);
+      }
+    }
+  }
+
+  void _ensureComments(Duration position) {
+    final cid = danmakuCid;
+    if (_audioOnly ||
+        !_ownerVisible ||
+        !commentsEnabled ||
+        cid == null ||
+        _resolving ||
+        media == null) {
+      return;
+    }
+    final displayPosition = position - _settings.danmakuOffset;
+    final current = _commentSegmentAt(position);
+    final resolvedDuration = media?.duration ?? Duration.zero;
+    final partDuration = part?.duration ?? Duration.zero;
+    final snapshotDuration = snapshots.value.duration;
+    final duration = resolvedDuration > Duration.zero
+        ? resolvedDuration
+        : partDuration > Duration.zero
+        ? partDuration
+        : snapshotDuration;
+    for (final entry in _segmentRequests.entries.toList()) {
+      if ((entry.key - current).abs() > 1) {
+        entry.value.cancel();
+        _segmentRequests.remove(entry.key);
+      }
+    }
+    _segments.removeWhere((segment, _) => (segment - current).abs() > 1);
+    _failedSegments.removeWhere((segment) => (segment - current).abs() > 1);
+    _prefetchFailedSegments.removeWhere(
+      (segment) => (segment - current).abs() > 1,
+    );
+    for (final segment in [
+      if (current > 1) current - 1,
+      current,
+      current + 1,
+    ]) {
+      if (duration > Duration.zero &&
+          Duration(seconds: (segment - 1) * 360) >= duration) {
+        continue;
+      }
+      if (segment == current) _prefetchFailedSegments.remove(segment);
+      if (!_segments.containsKey(segment) &&
+          !_segmentRequests.containsKey(segment) &&
+          !_failedSegments.contains(segment) &&
+          !_prefetchFailedSegments.contains(segment)) {
+        unawaited(_loadComments(_generation, cid, segment));
+      }
+    }
+    final window = displayPosition.inSeconds ~/ 15;
+    if (window != _lastCommentWindow) {
+      _lastCommentWindow = window;
+      _refreshCommentWindow(position);
+    }
+  }
+
+  Future<void> _loadComments(int generation, String cid, int segment) async {
+    final token = RequestCancellation();
+    _segmentRequests[segment] = token;
+    try {
+      final events = await repository.comments(
+        cid,
+        segment,
+        cancellation: token,
+      );
+      if (generation != _generation || token.isCancelled) return;
+      _segments[segment] = CommentSegment(events);
+      _prefetchFailedSegments.remove(segment);
+      _scheduleCommentRefresh();
+    } catch (failure) {
+      if (generation == _generation && !token.isCancelled) {
+        final current = _commentSegmentAt(snapshots.value.position);
+        if (segment == current) {
+          _failedSegments.add(segment);
+          auxiliaryMessage = 'Danmaku tạm thời không khả dụng và việc phát lại video không bị ảnh hưởng.';
+          _notify();
+        } else {
+          _prefetchFailedSegments.add(segment);
+        }
+      }
+    } finally {
+      if (identical(_segmentRequests[segment], token)) {
+        _segmentRequests.remove(segment);
+      }
+    }
+  }
+
+  void _scheduleCommentRefresh() {
+    if (_commentRefreshRequest != null) return;
+    final request = Object();
+    _commentRefreshRequest = request;
+    final generation = _generation;
+    scheduleMicrotask(() {
+      if (!identical(_commentRefreshRequest, request)) return;
+      _commentRefreshRequest = null;
+      if (generation == _generation) {
+        _refreshCommentWindow(snapshots.value.position);
+      }
+    });
+  }
+
+  void setDanmakuSendStyle(({int mode, int color, bool colorful}) style) {
+    if (_disposed ||
+        !const [1, 4, 5].contains(style.mode) ||
+        style.color < 0 ||
+        style.color > 0xffffff) {
+      return;
+    }
+    danmakuSendStyle.value = style;
+  }
+
+  void showSentDanmaku({
+    required String cid,
+    required int generation,
+    required String text,
+    required Duration position,
+    required int mode,
+    required int color,
+    bool colorful = false,
+    String? id,
+  }) {
+    if (_disposed ||
+        _closing ||
+        generation != sourceGeneration ||
+        cid != danmakuCid ||
+        media == null ||
+        _scope != accountScope() ||
+        _epoch != sessionEpoch()) {
+      return;
+    }
+    _sentComments.add(
+      TimedComment(
+        id: id ?? 'sent:$generation:${_sentCommentSequence++}',
+        position: position,
+        text: text,
+        mode: mode,
+        color: color,
+        colorful: colorful,
+        fontSize: 25,
+      ),
+    );
+    if (_sentComments.length > danmaku.maxVisible) _sentComments.removeAt(0);
+    _refreshCommentWindow(snapshots.value.position);
+  }
+
+  void _refreshCommentWindow(Duration position) {
+    if (_disposed || !_ownerVisible || !commentsEnabled) return;
+    final displayPosition = position - _settings.danmakuOffset;
+    final requiredHistory = danmaku.requiredHistory;
+    final history = requiredHistory > const Duration(seconds: 16)
+        ? requiredHistory
+        : const Duration(seconds: 16);
+    final events = mergeCommentWindow(
+      [
+        if (_sentComments.isNotEmpty) CommentSegment(_sentComments),
+        ..._segments.values,
+      ],
+      displayPosition - history,
+      displayPosition + const Duration(seconds: 60),
+    );
+    final density = <int, int>{};
+    final ids = <String>{};
+    final sentIds = {for (final event in _sentComments) event.id};
+    danmaku.replaceEvents(
+      events
+          .where((event) {
+            if (!ids.add(event.id)) return false;
+            final modeEnabled = switch (event.mode) {
+              4 => _settings.danmakuBottomEnabled,
+              5 => _settings.danmakuTopEnabled,
+              _ => _settings.danmakuScrollEnabled,
+            };
+            if (!modeEnabled ||
+                (_settings.danmakuBlockColored &&
+                    (event.colorful || (event.color & 0xffffff) != 0xffffff)) ||
+                (!sentIds.contains(event.id) &&
+                    _settings.danmakuMinimumWeight > 0 &&
+                    event.weight < _settings.danmakuMinimumWeight) ||
+                _settings.danmakuBlockedWords.any(
+                  (word) => word.isNotEmpty && event.text.contains(word),
+                )) {
+              return false;
+            }
+            // Locally acknowledged sends have already passed the explicit
+            // write path; a dense remote second must not hide their feedback.
+            if (sentIds.contains(event.id)) return true;
+            final second = event.position.inSeconds;
+            final count = (density[second] ?? 0) + 1;
+            density[second] = count;
+            return _settings.danmakuMaxPerSecond == 0 ||
+                count <= _settings.danmakuMaxPerSecond;
+          })
+          .map(
+            (event) => DanmakuEvent(
+              id: event.id,
+              at: event.position,
+              text: event.text,
+              mode: switch (event.mode) {
+                4 => DanmakuMode.bottom,
+                5 => DanmakuMode.top,
+                _ => DanmakuMode.scroll,
+              },
+              color: Color(0xff000000 | event.color),
+              isColorful: event.colorful && _settings.danmakuShowVip,
+              fontSize: event.fontSize.clamp(12, 36) * commentFontScale,
+            ),
+          ),
+      sorted: true,
+    );
+  }
+
+  int _commentSegmentAt(Duration playerPosition) {
+    final seconds = (playerPosition - _settings.danmakuOffset).inSeconds;
+    return (seconds < 0 ? 0 : seconds) ~/ 360 + 1;
+  }
+
+  Future<void> _loadSubtitleTracks(
+    int generation,
+    VideoDetail video,
+    VideoPart selected,
+    RequestCancellation token,
+  ) async {
+    try {
+      final List<SubtitleTrack> tracks;
+      if (metadataRepository case final repository?) {
+        final metadata = await repository.metadata(
+          video,
+          selected,
+          cancellation: token,
+        );
+        if (!_acceptMetadata(generation, token)) return;
+        chapters = normalizeChapters(
+          metadata.chapters,
+          media?.duration ?? selected.duration,
+        );
+        chaptersMessage = metadata.chapterFailure?.message;
+        _chaptersConfirmedEmpty =
+            metadata.chapterFailure == null && metadata.chapters.isEmpty;
+        if (!_chaptersConfirmedEmpty) {
+          _cancelHighEnergy();
+          highEnergy.value = null;
+        }
+        unawaited(ensureHighEnergy());
+        tracks = metadata.subtitles;
+        subtitleMessage = metadata.subtitleFailure?.message;
+      } else {
+        tracks = await repository.subtitles(
+          video.summary.id,
+          selected.cid,
+          cancellation: token,
+        );
+      }
+      if (!_acceptMetadata(generation, token)) return;
+      subtitleTracks = tracks;
+      final preference = _subtitlePreference;
+      _notify();
+      if (preference == null &&
+          (_settings.subtitlesEnabled || _audioOnly) &&
+          tracks.isNotEmpty) {
+        // Listening lyrics may be enabled independently of video subtitles.
+        // An explicit track choice/close still updates the shared preference.
+        await _selectSubtitle(0, remember: _settings.subtitlesEnabled);
+      } else if (preference != null) {
+        final index = tracks.indexWhere(
+          (track) => track.preferenceKey == preference,
+        );
+        if (index >= 0) await selectSubtitle(index);
+      }
+    } on AppFailure catch (failure) {
+      if (!_acceptMetadata(generation, token) ||
+          failure.kind == AppFailureKind.cancelled) {
+        return;
+      }
+      chaptersMessage = failure.message;
+      _notify();
+    }
+  }
+
+  bool _acceptMetadata(int generation, RequestCancellation token) =>
+      !_disposed &&
+      !_closing &&
+      generation == _generation &&
+      !token.isCancelled &&
+      _scope == accountScope() &&
+      _epoch == sessionEpoch();
+
+  void _clearTimeline() {
+    _cancelHighEnergy();
+    _highEnergyRequested = false;
+    _chaptersConfirmedEmpty = false;
+    highEnergy.value = null;
+    _storyboardCancellation?.cancel();
+    _storyboardCancellation = null;
+    chapters = const [];
+    chaptersMessage = null;
+    storyboard = null;
+    storyboardLoading = false;
+    storyboardMessage = null;
+    _storyboardRequested = false;
+  }
+
+  /// Preloads the preview index; later preview interactions can retry failures.
+  /// The active engine never seeks for preview.
+  Future<void> ensureStoryboard() async {
+    final repository = metadataRepository;
+    final video = detail?.summary.id;
+    final cid = danmakuCid;
+    if (_disposed ||
+        _closing ||
+        isLive ||
+        contentTarget is OfflinePlaybackTarget ||
+        (media == null && !_resolving) ||
+        repository == null ||
+        video == null ||
+        cid == null ||
+        _scope != accountScope() ||
+        _epoch != sessionEpoch() ||
+        _storyboardRequested) {
+      return;
+    }
+    _storyboardRequested = true;
+    storyboardLoading = true;
+    storyboardMessage = null;
+    final generation = _generation;
+    final token = RequestCancellation();
+    _storyboardCancellation = token;
+    _notify();
+    try {
+      final result = await repository.storyboard(
+        video,
+        cid,
+        cancellation: token,
+      );
+      if (!_acceptMetadata(generation, token)) return;
+      storyboard = result;
+      if (result == null) {
+        _storyboardRequested = false;
+      }
+    } on AppFailure catch (failure) {
+      if (!_acceptMetadata(generation, token) ||
+          failure.kind == AppFailureKind.cancelled) {
+        return;
+      }
+      storyboardMessage = 'Hình thu nhỏ tạm thời không có sẵn';
+      // Like the official progress bar, a new preview interaction can retry.
+      // The widget invokes this once on entry/drag start, never on every move.
+      _storyboardRequested = false;
+    } finally {
+      if (_acceptMetadata(generation, token)) {
+        _storyboardCancellation = null;
+        storyboardLoading = false;
+        _notify();
+      }
+    }
+  }
+
+  Future<void> selectSubtitle(int index) => _selectSubtitle(index);
+
+  Future<void> _selectSubtitle(int index, {bool remember = true}) async {
+    if (_disposed || _closing || index < -1 || index >= subtitleTracks.length) {
+      return;
+    }
+    final sourceGeneration = _generation;
+    final generation = ++_subtitleGeneration;
+    _subtitleCancellation?.cancel();
+    selectedSubtitle = index;
+    if (remember) {
+      _subtitlePreference = index >= 0 && index < subtitleTracks.length
+          ? subtitleTracks[index].preferenceKey
+          : '__off__';
+    }
+    subtitleCues = const [];
+    subtitleLoading = index >= 0;
+    subtitleMessage = null;
+    _notify();
+    if (index < 0 || index >= subtitleTracks.length) return;
+    final token = RequestCancellation();
+    _subtitleCancellation = token;
+    try {
+      final cues = await repository.subtitleCues(
+        subtitleTracks[index],
+        cancellation: token,
+      );
+      if (generation != _subtitleGeneration ||
+          !_acceptMetadata(sourceGeneration, token)) {
+        return;
+      }
+      subtitleCues = cues;
+      subtitleMessage = cues.isEmpty ? 'Phụ đề này không có nội dung để hiển thị' : null;
+    } on AppFailure catch (failure) {
+      if (generation != _subtitleGeneration ||
+          !_acceptMetadata(sourceGeneration, token) ||
+          failure.kind == AppFailureKind.cancelled) {
+        return;
+      }
+      subtitleMessage = 'Tải phụ đề không thành công, vui lòng chọn lại và thử lại.';
+    } catch (_) {
+      if (generation != _subtitleGeneration ||
+          !_acceptMetadata(sourceGeneration, token)) {
+        return;
+      }
+      subtitleMessage = 'Tải phụ đề không thành công, vui lòng chọn lại và thử lại.';
+    } finally {
+      if (generation == _subtitleGeneration &&
+          _acceptMetadata(sourceGeneration, token)) {
+        subtitleLoading = false;
+        _notify();
+      }
+    }
+  }
+
+  Future<void> togglePlaying() async {
+    if (_featuredWaitingForPanel) return;
+    ++_audioIntentRevision;
+    final reclaimFocus = audioFocus != null && !_desiredPlaying;
+    _interruptedGeneration = null;
+    _automaticRepeat = null;
+    if (!_desiredPlaying || snapshots.value.phase == PlaybackPhase.ended) {
+      sleepTimer.checkDeadline();
+      sleepTimer.acknowledgeElapsed();
+    }
+    if (snapshots.value.phase == PlaybackPhase.ended && !_resolving) {
+      if (isLive) {
+        _desiredPlaying = true;
+        await retry();
+        return;
+      }
+      final generation = _generation;
+      _cancelCloudResume();
+      _desiredPlaying = true;
+      _notify();
+      try {
+        await engine.seek(Duration.zero);
+        if (_disposed || generation != _generation) return;
+        danmaku.seekConfirmed(engine.currentSnapshot.position);
+        _lastCommentWindow = null;
+        _ensureComments(engine.currentSnapshot.position);
+        await _syncPlayback(forcePlay: true);
+        if (_disposed || generation != _generation) return;
+        await _saveProgress();
+      } on PlayerFailure catch (failure) {
+        if (generation == _generation && !_disposed) {
+          error = failure.message;
+          _notify();
+        }
+      }
+      return;
+    }
+    _desiredPlaying = !_desiredPlaying;
+    if (!_desiredPlaying) _cancelRecovery();
+    _notify();
+    if (_resolving) {
+      if (_openingLiveGeneration == _generation) await _command(_syncPlayback);
+      return;
+    }
+    await _command(() => _syncPlayback(forcePlay: reclaimFocus));
+    await _saveProgress();
+  }
+
+  /// Idempotent system play commands must never toggle a playing source off.
+  Future<void> play() async {
+    if (_featuredWaitingForPanel) return;
+    final intentChanged = !_desiredPlaying;
+    final reclaimFocus = audioFocus != null && intentChanged;
+    if (intentChanged) ++_audioIntentRevision;
+    _interruptedGeneration = null;
+    _automaticRepeat = null;
+    if (_disposed || _closing) return;
+    sleepTimer.checkDeadline();
+    sleepTimer.acknowledgeElapsed();
+    if (error != null && !_resolving) {
+      _desiredPlaying = true;
+      await retry();
+      return;
+    }
+    if (snapshots.value.phase == PlaybackPhase.ended && !_resolving) {
+      await togglePlaying();
+      return;
+    }
+    _desiredPlaying = true;
+    if (intentChanged) _notify();
+    if (_resolving) {
+      if (_openingLiveGeneration == _generation) await _command(_syncPlayback);
+      return;
+    }
+    await _command(() => _syncPlayback(forcePlay: reclaimFocus));
+    await _saveProgress();
+  }
+
+  Future<void> pause() async {
+    ++_audioIntentRevision;
+    _interruptedGeneration = null;
+    await _pause();
+  }
+
+  Future<void> _pause() async {
+    _automaticRepeat = null;
+    _desiredPlaying = false;
+    _cancelRecovery();
+    _notify();
+    await _command(() => _syncPlayback(forcePause: true));
+    await _saveProgress();
+  }
+
+  /// Navigation suspension keeps the source, position and play/pause intent.
+  /// The permission changes synchronously so a late resolve cannot autoplay.
+  Future<void> setPlaybackAllowed(bool allowed) {
+    if (_disposed || _closing || _playbackAllowed == allowed) {
+      return _playbackCommands ?? Future.value();
+    }
+    _playbackAllowed = allowed;
+    if (allowed) {
+      _prepareFeaturedNeighbor();
+    } else {
+      unawaited(featuredStandby?.clear(owner: this));
+      _featuredSwipePreview = null;
+      _discardFeaturedPaused();
+      _discardFeaturedClaimed();
+    }
+    if (!allowed) {
+      _interruptedGeneration = null;
+      _cancelRecovery();
+      _notify();
+    }
+    return _syncPlayback();
+  }
+
+  Future<void> _syncPlayback({
+    bool forcePause = false,
+    bool forcePlay = false,
+  }) {
+    final generation = _generation;
+    if (_resolving && _openingLiveGeneration == generation) {
+      // Permission or intent can change while the native live load is pending,
+      // even before the engine publishes its first snapshot for this source.
+      sleepTimer.checkDeadline();
+      if (sleepTimer.elapsed) _desiredPlaying = false;
+      return _syncOpeningLivePlayback(generation);
+    }
+    final operation = (_playbackCommands ?? Future<void>.value()).then((
+      _,
+    ) async {
+      if (_disposed || generation != _generation) return;
+      sleepTimer.checkDeadline();
+      if (sleepTimer.elapsed) _desiredPlaying = false;
+      if (!_playbackAllowed || _featuredWaitingForPanel) {
+        if (engine.currentSnapshot.desiredPlaying ||
+            engine.currentSnapshot.phase == PlaybackPhase.playing) {
+          await engine.pause();
+        }
+      } else if (!_resolving && media != null) {
+        // Phase and play intent are independent. Explicit replay must issue
+        // play even when seeking out of EOF retains the previous play intent.
+        if (_desiredPlaying &&
+            (forcePlay || !engine.currentSnapshot.desiredPlaying)) {
+          if (audioFocus == null || await _requestAudioFocus(generation)) {
+            await engine.play();
+          }
+        } else if (!_desiredPlaying &&
+            (forcePause || engine.currentSnapshot.desiredPlaying)) {
+          await engine.pause();
+        }
+      }
+      if (generation == _generation &&
+          (!_playbackAllowed || !_desiredPlaying) &&
+          _interruptedGeneration == null) {
+        await _releaseAudioFocus();
+      }
+    });
+    final completed = operation.then(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    _playbackCommands = completed;
+    unawaited(
+      completed.then((_) {
+        if (identical(_playbackCommands, completed)) _playbackCommands = null;
+      }),
+    );
+    return operation;
+  }
+
+  Future<void> _syncOpeningLivePlayback(int generation) async {
+    if (_playbackAllowed && _desiredPlaying && sourceMatchesAccount) {
+      if (audioFocus == null || await _requestAudioFocus(generation)) {
+        await engine.play();
+      }
+    } else {
+      await engine.pause();
+      if (generation == _generation &&
+          (!_desiredPlaying || !_playbackAllowed) &&
+          _interruptedGeneration == null) {
+        await _releaseAudioFocus();
+      }
+    }
+  }
+
+  int _seekRevision = 0;
+  Duration? _seekTarget;
+  int? _seekTargetGeneration;
+
+  // Command anchors may use an unconfirmed target; playback clocks must not.
+  Duration get commandPosition => _seekTargetGeneration == _generation
+      ? _seekTarget ?? snapshots.value.position
+      : snapshots.value.position;
+
+  Future<void> seekBy(Duration offset) {
+    // Native position remains at the old frame until seek finishes. Repeated
+    // relative commands must advance the pending target instead of restarting it.
+    final position = commandPosition;
+    var target = position + offset;
+    final duration = snapshots.value.duration;
+    if (target < Duration.zero) target = Duration.zero;
+    if (duration > Duration.zero && target > duration) target = duration;
+    if (target == position) return Future.value();
+    return seek(target);
+  }
+
+  Future<void> seek(Duration target) async {
+    if (isLive || _disposed || _closing) return;
+    if (_recoveryTimer != null) _cancelRecovery();
+    if (target < Duration.zero) target = Duration.zero;
+    final revision = ++_seekRevision;
+    final generation = _generation;
+    _seekTarget = target;
+    _seekTargetGeneration = generation;
+    if (_automaticRepeat != null) {
+      _automaticRepeat = null;
+      _desiredPlaying = false;
+    }
+    _cancelCloudResume();
+    try {
+      await _command(() => engine.seek(target));
+    } finally {
+      if (generation == _generation && revision == _seekRevision) {
+        _seekTarget = null;
+      }
+    }
+    if (_disposed ||
+        _closing ||
+        generation != _generation ||
+        revision != _seekRevision ||
+        engine.currentSnapshot.isSeeking ||
+        engine.currentSnapshot.phase == PlaybackPhase.failed) {
+      return;
+    }
+    danmaku.seekConfirmed(engine.currentSnapshot.position);
+    _lastCommentWindow = null;
+    _ensureComments(engine.currentSnapshot.position);
+    await _saveProgress();
+  }
+
+  double? _temporaryRateOriginal;
+  int? _temporaryRateGeneration;
+  int _temporaryRateRevision = 0;
+  double? _rateTarget, _volumeTarget;
+  int? _rateTargetGeneration, _volumeTargetGeneration;
+  int _rateTargetRevision = 0, _volumeTargetRevision = 0;
+  int? _pendingRateMemoryRevision;
+  final _rateCommands = MediaCommandPump();
+  final _volumeCommands = MediaCommandPump();
+  final _audioGainCommands = MediaCommandPump();
+
+  double _audioGainFor(PlaybackMedia source) =>
+      isLive || contentTarget is OfflinePlaybackTarget
+      ? 0
+      : source.loudness?.gainDb(_settings.audioNormalization) ?? 0;
+
+  Future<void> _applyAudioGain() {
+    final control = engine;
+    if (control is! AudioGainControl) return Future.value();
+    final generation = _generation;
+    return _audioGainCommands.submit(
+      () => _command(() async {
+        final source = media;
+        if (_disposed ||
+            _closing ||
+            generation != _generation ||
+            _scope != accountScope() ||
+            _epoch != sessionEpoch() ||
+            source == null) {
+          return;
+        }
+        final gain = _audioGainFor(source);
+        await (control as AudioGainControl).setAudioGain(
+          _ducked ? (gain - 6.02).clamp(-60, 30).toDouble() : gain,
+        );
+      }),
+    );
+  }
+
+  Future<void> _applyAndroidAudioOutput(AndroidAudioOutput output) async {
+    if (engine case final AndroidAudioOutputControl control
+        when !_closing && !_disposed) {
+      final generation = _generation;
+      try {
+        await control.setAndroidAudioOutput(output);
+      } on PlayerFailure catch (failure) {
+        if (generation == _generation &&
+            !_disposed &&
+            !_closing &&
+            output == _settings.androidAudioOutput) {
+          auxiliaryMessage = failure.message;
+          _notify();
+        }
+      }
+    }
+  }
+
+  Future<void> _applyCacheLimits(PlaybackCacheLimits limits) async {
+    if (engine case final PlaybackCacheControl control
+        when !_closing && !_disposed) {
+      final generation = _generation;
+      try {
+        await control.setCacheLimits(limits);
+      } on PlayerFailure catch (failure) {
+        if (generation == _generation &&
+            !_disposed &&
+            !_closing &&
+            limits == _settings.playbackCacheLimits(live: isLive)) {
+          auxiliaryMessage = failure.message;
+          _notify();
+        }
+      }
+    }
+  }
+
+  double get commandRate => _rateTargetGeneration == _generation
+      ? _rateTarget ?? _temporaryRateOriginal ?? snapshots.value.rate
+      : _temporaryRateOriginal ?? snapshots.value.rate;
+  double get commandVolume => _resolving && _isFeaturedClip(detail, part)
+      ? _featuredOpeningVolume
+      : _volumeTargetGeneration == _generation
+      ? _volumeTarget ?? snapshots.value.volume
+      : snapshots.value.volume;
+
+  Future<void> _serializeRate(Future<void> Function() action) {
+    final generation = _generation;
+    return _rateCommands.submit(() async {
+      if (_disposed || _closing || generation != _generation) return;
+      await action();
+      // Restoration can replace a queued permanent native call. Confirm and
+      // remember its latest target here as well as in setRate's direct path.
+      final target = _rateTarget;
+      final memoryRevision = _pendingRateMemoryRevision;
+      if (generation == _generation &&
+          target != null &&
+          memoryRevision != null &&
+          engine.currentSnapshot.rate == target) {
+        _rateMemory.remember(target, revision: memoryRevision);
+        _rateTarget = null;
+      }
+    });
+  }
+
+  Future<void> beginTemporaryRate(double rate) {
+    if (isLive) return Future.value();
+    _temporaryRateOriginal ??= commandRate;
+    _temporaryRateGeneration = snapshots.value.generation;
+    final revision = ++_temporaryRateRevision;
+    return _serializeRate(() async {
+      if (revision != _temporaryRateRevision) return;
+      await _command(() => _setEngineRate(rate));
+    });
+  }
+
+  Future<void> endTemporaryRate({int? expectedGeneration}) async {
+    if (expectedGeneration != null &&
+        expectedGeneration != _temporaryRateGeneration) {
+      return;
+    }
+    final rate = _temporaryRateOriginal;
+    final sameSource = _temporaryRateGeneration == snapshots.value.generation;
+    final revision = ++_temporaryRateRevision;
+    if (rate != null && sameSource) await _applyRate(rate);
+    if (_temporaryRateRevision == revision) {
+      _temporaryRateOriginal = null;
+      _temporaryRateGeneration = null;
+    }
+  }
+
+  Future<void> _applyRate(double rate) => isLive
+      ? Future.value()
+      : _serializeRate(() => _command(() => _setEngineRate(rate)));
+
+  Future<void> _setEngineRate(double rate) async {
+    // Compare inside the command pump: an in-flight hold may still need to
+    // finish before its restoration target becomes the current native rate.
+    if (engine.currentSnapshot.rate != rate) await engine.setRate(rate);
+  }
+
+  Future<void> setRate(double rate) {
+    if (isLive || _disposed || _closing) return Future.value();
+    final generation = _generation;
+    final revision = ++_rateTargetRevision;
+    _rateTarget = rate;
+    _rateTargetGeneration = generation;
+    if (_temporaryRateOriginal != null) _temporaryRateOriginal = rate;
+    final memoryRevision = _rateMemory.beginChange();
+    _pendingRateMemoryRevision = memoryRevision;
+    return _serializeRate(
+      () => _command(() async {
+        try {
+          await _setEngineRate(rate);
+          if (_disposed || _closing || generation != _generation) return;
+          _rateMemory.remember(rate, revision: memoryRevision);
+        } on PlayerFailure {
+          if (generation == _generation) {
+            _rateCommands.discardPending();
+            _rateTarget = null;
+            ++_rateTargetRevision;
+          }
+          rethrow;
+        } finally {
+          if (revision == _rateTargetRevision) _rateTarget = null;
+        }
+      }),
+    );
+  }
+
+  double _volumeBeforeMute = 100;
+  bool _tabMuted = false;
+
+  Future<void> setVolume(double volume) {
+    if (volume == 0 && commandVolume > 0) _volumeBeforeMute = commandVolume;
+    return _applyVolume(volume, remember: true);
+  }
+
+  Future<void> toggleMute({bool tabOnly = false}) {
+    final volume = commandVolume;
+    if (volume > 0) _volumeBeforeMute = volume;
+    return _applyVolume(
+      volume > 0 ? 0 : _volumeBeforeMute,
+      remember: !tabOnly,
+      tabMuted: tabOnly && volume > 0,
+    );
+  }
+
+  Future<void> _applyVolume(
+    double volume, {
+    bool remember = false,
+    bool tabMuted = false,
+  }) {
+    if (_disposed || _closing) return Future.value();
+    final generation = _generation;
+    final revision = ++_volumeTargetRevision;
+    _volumeTargetGeneration = generation;
+    _volumeTarget = volume;
+    final memoryRevision = remember ? _volumeMemory.beginChange() : null;
+    return _volumeCommands.submit(
+      () => _command(() async {
+        if (_disposed || _closing || generation != _generation) return;
+        final wasTabMuted = _tabMuted;
+        _tabMuted = tabMuted;
+        try {
+          await engine.setVolume(volume);
+          if (_disposed || _closing || generation != _generation) return;
+          if (_resolving && _isFeaturedClip(detail, part) && !tabMuted) {
+            _openingVolume = volume;
+          }
+          if (memoryRevision != null) {
+            _volumeMemory.remember(volume, revision: memoryRevision);
+          }
+        } on PlayerFailure {
+          if (generation == _generation) {
+            _tabMuted = wasTabMuted;
+            _volumeCommands.discardPending();
+            _volumeTarget = null;
+            ++_volumeTargetRevision;
+          }
+          rethrow;
+        } finally {
+          if (revision == _volumeTargetRevision) _volumeTarget = null;
+        }
+      }),
+    );
+  }
+
+  Future<void> _command(Future<void> Function() action) async {
+    final generation = _generation;
+    try {
+      await action();
+    } on PlayerFailure catch (failure) {
+      if (generation == _generation && !_disposed) {
+        error = failure.message;
+        _notify();
+      }
+    }
+  }
+
+  Future<void> changeQuality(int quality) async {
+    final video = detail;
+    final selected = part;
+    if (contentTarget == null && (video == null || selected == null)) return;
+    await open(
+      video,
+      selected,
+      quality: quality,
+      force: true,
+      position: media == null ? _openingPosition : snapshots.value.position,
+      rate:
+          _temporaryRateOriginal ??
+          (media == null ? _openingRate : snapshots.value.rate),
+      volume: media == null ? _openingVolume : snapshots.value.volume,
+      target: contentTarget,
+      title: contentTitle,
+    );
+  }
+
+  Future<void> changeAudioQuality(AudioQualityPreference quality) async {
+    final current = media;
+    if (_disposed ||
+        _closing ||
+        _resolving ||
+        isLive ||
+        current == null ||
+        current.kind != PlaybackMediaKind.dash ||
+        !current.audioTracks.any((option) => option.quality == quality) ||
+        current.audioQuality == quality) {
+      return;
+    }
+    await open(
+      detail,
+      part,
+      target: contentTarget,
+      title: contentTitle,
+      quality: _quality,
+      audioQuality: quality,
+      force: true,
+      position: snapshots.value.position,
+      rate: _temporaryRateOriginal ?? snapshots.value.rate,
+      volume: snapshots.value.volume,
+      desiredPlaying: _desiredPlaying,
+    );
+  }
+
+  Future<void> setAudioOnly(bool enabled) async {
+    if (_disposed ||
+        _closing ||
+        enabled == _listeningMode.enabled ||
+        (enabled && (!canListen || _resolving))) {
+      return;
+    }
+    await _listeningMode.select(enabled);
+  }
+
+  Future<void> _applyListeningMode() async {
+    if (_disposed ||
+        _closing ||
+        _sourceCancellation?.isCancelled != false ||
+        !sourceMatchesAccount ||
+        isLive ||
+        _audioOnly == _listeningMode.enabled ||
+        (contentTarget == null && (detail == null || part == null))) {
+      return;
+    }
+    if (_listeningMode.enabled) {
+      _featuredSwipePreview = null;
+      unawaited(featuredStandby?.clear(owner: this));
+      _discardFeaturedPaused();
+      _discardFeaturedClaimed();
+    }
+    await open(
+      detail,
+      part,
+      target: contentTarget,
+      title: contentTitle,
+      quality: _quality,
+      force: true,
+      position: media == null ? _openingPosition : snapshots.value.position,
+      rate:
+          _temporaryRateOriginal ??
+          (media == null ? _openingRate : snapshots.value.rate),
+      volume: media == null ? _openingVolume : snapshots.value.volume,
+      desiredPlaying: _desiredPlaying,
+    );
+  }
+
+  Future<void> changeLiveLine(int line) async {
+    final current = media;
+    if (!isLive ||
+        current == null ||
+        line < 0 ||
+        line >= current.video.urls.length ||
+        (line == _liveLine && error == null)) {
+      return;
+    }
+    await changeLiveStream(
+      _liveStreamPreference,
+      quality: _quality,
+      line: line,
+    );
+  }
+
+  Future<void> changeLiveStream(
+    LiveStreamPreference preference, {
+    required int quality,
+    required int line,
+  }) async {
+    final current = media;
+    if (!isLive || current == null || !sourceMatchesAccount) return;
+    final stream = LivePlaybackStream.select(current.liveStreams, preference);
+    // A play-info response already contains every stream and CDN for this
+    // quality. A new quality or an explicit reload needs a fresh response.
+    final selected =
+        quality != _quality && quality != (stream?.quality ?? current.quality)
+        ? null
+        : stream != null
+        ? PlaybackMedia.live(
+            roomId: current.liveRoomId,
+            stream: stream,
+            streams: current.liveStreams,
+            qualityLabels: current.qualityLabels,
+            headers: current.headers,
+          )
+        : preference == _liveStreamPreference
+        ? current
+        : null;
+    await _open(
+      null,
+      null,
+      quality: quality,
+      selectedLiveMedia: selected,
+      liveLine: line,
+      liveStream: preference,
+      force: true,
+      desiredPlaying: _desiredPlaying,
+      volume: snapshots.value.volume,
+      target: contentTarget,
+      title: contentTitle,
+    );
+  }
+
+  Future<void> changeVoice(PlaybackVoice voice) async {
+    final video = detail;
+    final selected = part;
+    if (_disposed ||
+        _closing ||
+        contentTarget != null ||
+        video == null ||
+        selected == null ||
+        repository is! VoicePlaybackRepository) {
+      return;
+    }
+    final option = voice.isOriginal
+        ? const PlaybackVoice.original()
+        : voiceTracks.where((track) => track.key == voice.key).firstOrNull;
+    if (option == null || (option.key == _voice.key && media != null)) return;
+    if (_subtitlePreference != '__off__' &&
+        (_subtitlePreference != null || _settings.subtitlesEnabled) &&
+        option.subtitleLanguage.isNotEmpty) {
+      _subtitlePreference = option.subtitleLanguage;
+    }
+    await open(
+      video,
+      selected,
+      voice: option,
+      quality: _quality,
+      force: true,
+      position: media == null ? _openingPosition : snapshots.value.position,
+      rate:
+          _temporaryRateOriginal ??
+          (media == null ? _openingRate : snapshots.value.rate),
+      volume: media == null ? _openingVolume : snapshots.value.volume,
+      desiredPlaying: _desiredPlaying,
+    );
+  }
+
+  Future<void> retry() => _retry(null);
+
+  Future<void> _retry(PlaybackMedia? retryMedia) async {
+    final video = detail;
+    final selected = part;
+    if (contentTarget != null || (video != null && selected != null)) {
+      await _open(
+        video,
+        selected,
+        force: true,
+        quality: _quality,
+        position: media == null ? _openingPosition : snapshots.value.position,
+        rate:
+            _temporaryRateOriginal ??
+            (media == null ? _openingRate : snapshots.value.rate),
+        volume: media == null ? _openingVolume : snapshots.value.volume,
+        desiredPlaying: _desiredPlaying,
+        target: contentTarget,
+        title: contentTitle,
+        allowColorFallback: _allowColorFallback,
+        retryMedia: retryMedia,
+      );
+    }
+  }
+
+  Future<void> stop({bool clearCheckpoints = true}) async {
+    _featuredPresentation = null;
+    // Swiping can unmount the previous panel before the selected card's
+    // delayed details arrive. Retain its prepared engine through that gap.
+    if (clearCheckpoints || _featuredOwner == null) {
+      _featuredSwipePreview = null;
+      unawaited(featuredStandby?.clear(owner: this));
+      _discardFeaturedPaused();
+    }
+    _featuredPlaying = null;
+    _featuredWaitingForPanel = false;
+    if (_ownsSleepTimer) sleepTimer.cancel();
+    _cancelRecovery();
+    _audioOnly = false;
+    _audioQuality = null;
+    _nextSourceIntent = null;
+    if (clearCheckpoints) {
+      _checkpoints.clear();
+      _navigationCheckpoints.clear();
+      _featuredVisits.clear();
+      _featuredHistoryOwner = null;
+    }
+    _activeOwner = null;
+    _openingPosition = null;
+    _temporaryRateOriginal = null;
+    _temporaryRateGeneration = null;
+    _temporaryRateRevision++;
+    _subtitlePreference = null;
+    _voice = const PlaybackVoice.original();
+    _voices = const [];
+    subtitleLoading = false;
+    subtitleMessage = null;
+    final generation = ++_generation;
+    subtitleTracks = const [];
+    subtitleCues = const [];
+    selectedSubtitle = -1;
+    _clearTimeline();
+    _sponsorCancellation?.cancel();
+    sponsorSegments = const [];
+    sponsorLoading = false;
+    sponsorMessage = null;
+    _skippedSponsors.clear();
+    _sponsorSeeking = false;
+    _sourceCancellation?.cancel();
+    _subtitleCancellation?.cancel();
+    for (final token in _segmentRequests.values) {
+      token.cancel();
+    }
+    _segmentRequests.clear();
+    _commentRefreshRequest = null;
+    _sentComments.clear();
+    // Capture the old progress before invalidating the source. A same-source
+    // reopen during the write must advance generation instead of reusing it.
+    final savedProgress = _saveProgress();
+    _recommendation = null;
+    _cancelCloudResume();
+    media = null;
+    _resolving = false;
+    await savedProgress;
+    if (generation != _generation || _disposed) return;
+    contentTarget = null;
+    contentTitle = null;
+    error = null;
+    await engine.stop();
+    if (generation != _generation || _disposed) return;
+    await _releaseAudioFocus();
+    if (generation != _generation || _disposed) return;
+    danmaku.replaceEvents(const []);
+    _notify();
+  }
+
+  Future<void> close({VoidCallback? onPlaybackStopped}) async {
+    if (_disposed || _closing) return;
+    _closing = true;
+    _listeningMode.removeListener(_applyListeningMode);
+    Object? firstError;
+    StackTrace? firstStack;
+    Future<void> attempt(Future<void> Function() action) async {
+      try {
+        await action();
+      } catch (error, stackTrace) {
+        firstError ??= error;
+        firstStack ??= stackTrace;
+      }
+    }
+
+    await attempt(() async {
+      await stop();
+      onPlaybackStopped?.call();
+    });
+    await attempt(_releaseAudioFocus);
+    await attempt(() async => _historyReporter?.close());
+    _disposed = true;
+    for (final subscription in _subscriptions) {
+      await attempt(subscription.cancel);
+    }
+    final playbackCommands = _playbackCommands;
+    if (playbackCommands != null) await attempt(() => playbackCommands);
+    await attempt(engine.dispose);
+    if (featuredStandby case final standby?) {
+      await attempt(() => standby.clear(owner: this));
+    }
+    if (_retiringEngine case final retiring?) await attempt(() => retiring);
+    await attempt(() async => snapshots.dispose());
+    await attempt(() async => highEnergy.dispose());
+    if (_ownsSleepTimer) await attempt(() async => sleepTimer.dispose());
+    await attempt(() async => danmakuSendStyle.dispose());
+    await attempt(() async => danmaku.dispose());
+    _clock.stop();
+    super.dispose();
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStack!);
+    }
+  }
+}
+
+final class _PlaybackCheckpoint {
+  const _PlaybackCheckpoint({
+    required this.videoId,
+    required this.partKey,
+    required this.scope,
+    required this.epoch,
+    required this.position,
+    required this.rate,
+    required this.volume,
+    required this.quality,
+    this.liveLine = 0,
+    this.liveStream = LiveStreamPreference.automatic,
+    required this.desiredPlaying,
+    this.subtitleLabel,
+    this.target,
+    this.voice = const PlaybackVoice.original(),
+    this.audioQuality,
+    this.recommendation,
+  });
+  final VideoId? videoId;
+  final (String, String?)? partKey;
+  final ContentPlaybackTarget? target;
+  final String scope;
+  final int epoch;
+  final Duration? position;
+  final double rate;
+  final double volume;
+  final int quality;
+  final int liveLine;
+  final LiveStreamPreference liveStream;
+  final bool desiredPlaying;
+  final String? subtitleLabel;
+  final PlaybackVoice voice;
+  final AudioQualityPreference? audioQuality;
+  final RecommendationPlaybackContext? recommendation;
+}
+
+String sponsorCategoryLabel(String category) => switch (category) {
+  'sponsor' => 'Quảng cáo tài trợ',
+  'intro' => 'Đoạn mở đầu',
+  'outro' => 'Đoạn kết thúc',
+  'selfpromo' => 'Tự quảng bá',
+  'interaction' => 'Nhắc tương tác',
+  'preview' => 'Trailer',
+  _ => 'Đánh dấu các mảnh',
+};

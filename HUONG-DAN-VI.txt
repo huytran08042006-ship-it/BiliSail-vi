@@ -1,0 +1,74 @@
+BiliSail 1.3.2+2 — BẢN VIỆT HOÁ (nguồn đầy đủ)
+================================================
+
+ĐÂY LÀ GÌ
+---------
+Toàn bộ source Flutter của BiliSail (tag v1.3.2+2) đã được Việt hoá ở tầng mã nguồn.
+Không phải tweak, không phải patch binary — mọi chuỗi tiếng Trung trong giao diện
+đã được dịch sang tiếng Việt ngay trong code, nên build ra là tiếng Việt thật.
+
+ĐÃ LÀM GÌ
+---------
+1. Dịch 2.593 chuỗi giao diện (lib/ và packages/*/lib) sang tiếng Việt.
+   - ~390 chuỗi then chốt (menu, nút, cài đặt, thông báo lỗi thường gặp) dịch tay.
+   - Phần còn lại dịch máy rồi rà lại thuật ngữ (danmaku, độ phân giải, âm lượng...).
+2. Giữ nguyên 100% placeholder nội suy kiểu ${...} / $tenBien — không làm hỏng logic.
+3. Không đụng vào thư mục test/ (dữ liệu test giữ nguyên).
+4. ios/Runner/Info.plist:
+   - 2 câu xin quyền ảnh đã dịch sang tiếng Việt
+   - CFBundleDevelopmentRegion = vi, thêm CFBundleLocalizations = [vi, en]
+5. Font mặc định đổi sang HarmonyOS Sans (font này có đủ dấu tiếng Việt; font Douyin
+   mặc định cũ thì thiếu ạ ả ấ ầ ệ ộ ... nên sẽ bị ô vuông).
+6. Thêm workflow .github/workflows/build-ios-vi.yml — bấm 1 nút là ra IPA chưa ký.
+
+ĐÃ KIỂM TRA GÌ
+-------------
+- Toàn bộ 815 file Dart được Dart SDK 3.14.2 phân tích cú pháp: không lỗi.
+- Còn sót 1 chuỗi tiếng Trung trong file cài đặt phím tắt đã được dịch tay.
+- CHƯA build thử được IPA: máy chạy việc này là Linux, không có Xcode/macOS,
+  mà Flutter bắt buộc phải có macOS + Xcode mới ra được file iOS.
+  Vì vậy IPA phải build trên máy Mac hoặc trên GitHub Actions (macOS).
+
+BA CÁCH RA IPA
+--------------
+Cách A — đưa tôi quyền, tôi build hộ (nhanh nhất):
+  Gửi một GitHub token (fine-grained, quyền: Contents = Read/Write,
+  Actions = Read/Write) của tài khoản bạn. Tôi sẽ tạo repo, đẩy source lên,
+  chạy workflow, tải IPA về và gửi lại cho bạn. Xong việc bạn vào
+  Settings > Developer settings > Tokens xoá token đó là an toàn.
+
+Cách B — tự làm bằng GitHub Desktop (miễn phí, không cần biết git):
+  1. Tạo tài khoản GitHub (nếu chưa có).
+  2. Cài GitHub Desktop, đăng nhập.
+  3. Trên web GitHub: New repository > tên tuỳ ý > Private > Create.
+  4. GitHub Desktop: File > Clone repository > chọn repo vừa tạo.
+  5. Mở thư mục repo vừa clone, copy TOÀN BỘ nội dung đã giải nén vào đó
+     (thay thế file cũ nếu có).
+  6. GitHub Desktop: gõ "viet hoa" ở ô Summary > Commit to main > Push origin.
+  7. Trên web repo: tab Actions > chọn "Build VI iOS" > Run workflow > Run workflow.
+  8. Đợi ~60-90 phút (lần đầu phải biên dịch FFmpeg cho iOS nên lâu).
+  9. Vào mục Artifacts của lần chạy đó > tải BiliSail-vi-ios-unsigned.
+  Lưu ý: repo Private thì Actions có hạn mức phút/tháng; repo Public thì miễn phí
+  nhưng ai cũng xem được source (source này vốn đã công khai trên GitHub).
+
+Cách C — có máy Mac:
+  git clone <repo của bạn> && cd BiliSail
+  ./tool/setup-flutter-main.ps1 (hoặc cài Flutter main ứng với .flutter-version)
+  flutter pub get
+  ./tool/build-release.ps1 -Target ios-arm64
+  → artifacts/ios-arm64/release/*-unsigned.ipa
+
+KÝ VÀ CÀI
+---------
+IPA sinh ra là bản CHƯA KÝ. Ký bằng Esign / Sideloadly / TrollStore như bạn vẫn làm:
+- Sideloadly (có PC): cắm iPhone, kéo IPA vào, đăng nhập Apple ID (free) hoặc .p12.
+- Esign / Scarlet (trên máy): Import IPA > Sign > chọn certificate > Install.
+- TrollStore: cài thẳng, không hết hạn (nếu máy hỗ trợ).
+Bundle ID mặc định: dev.bilisail.bilisail — đổi được lúc ký nếu trùng app đã cài.
+
+LƯU Ý
+-----
+- Bản này chỉ có tiếng Việt, không còn tiếng Trung trong giao diện.
+- Bản quyền: BiliSail là GPL-3.0. Bạn sửa và dùng cá nhân thoải mái; nếu phát hành
+  lại cho người khác thì phải mở source theo GPL.
+- Đây là client bên thứ ba của Bilibili, không liên quan Bilibili chính thức.

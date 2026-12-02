@@ -1,0 +1,438 @@
+import '../../support/material_tooltip_finder.dart';
+
+import 'dart:async';
+
+import 'package:bilisail/domain/comment_target.dart';
+import 'package:bilisail/domain/dynamic_post.dart';
+import 'package:bilisail/domain/video.dart';
+import 'package:bilisail/features/comments/application/comment_link_resolver.dart';
+import 'package:bilisail/features/comments/domain/comments_repository.dart';
+import 'package:bilisail/features/auth/application/auth_controller.dart';
+import 'package:bilisail/features/auth/domain/auth_repository.dart';
+import 'package:bilisail/features/comments/application/comments_controller.dart';
+import 'package:bilisail/shared/ui/comments_panel.dart';
+import 'package:bilisail/shared/ui/comment_rich_content.dart';
+import 'package:bilisail/shared/ui/network_avatar.dart';
+import 'package:bilisail/features/dynamic/application/dynamic_actions_controller.dart';
+import 'package:bilisail/features/dynamic/domain/dynamic_repository.dart';
+import 'package:bilisail/shared/ui/dynamic_post_interactions.dart';
+import 'package:bilisail/shared/ui/dynamic_detail_layout.dart';
+import 'package:bilisail/shared/ui/app_notice.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/dynamic_fakes.dart';
+import '../../support/input_test_app.dart';
+
+void main() {
+  late DynamicAuthFake auth;
+  late DynamicRepositoryFake repository;
+  late DynamicCommentsFake comments;
+  late List<CommentTargetType> types;
+  final post = DynamicPost(
+    id: '100',
+    authorName: '动态作者',
+    text: '动态正文',
+    likeCount: 4,
+    repostCount: 2,
+    commentCount: 1,
+    commentTarget: const CommentTarget('11', CommentTargetType.album),
+  );
+
+  setUp(() {
+    auth = DynamicAuthFake();
+    repository = DynamicRepositoryFake();
+    comments = DynamicCommentsFake();
+    types = [];
+  });
+  tearDown(() => auth.stream.close());
+
+  Future<void> show(
+    WidgetTester tester, {
+    double width = 800,
+    double height = 900,
+    double keyboardInset = 0,
+    double scale = 1,
+    DynamicPost? value,
+    void Function(VideoId)? onOpenCommentVideo,
+  }) async {
+    await tester.binding.setSurfaceSize(Size(width, height));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          if (onOpenCommentVideo != null)
+            commentVideoNavigatorProvider.overrideWithValue(onOpenCommentVideo),
+          authRepositoryProvider.overrideWithValue(auth),
+          dynamicRepositoryProvider.overrideWithValue(repository),
+          commentsRepositoryProvider.overrideWith((ref, type) {
+            types.add(type);
+            return comments;
+          }),
+        ],
+        child: InputTestApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(scale),
+              viewInsets: EdgeInsets.only(bottom: keyboardInset),
+            ),
+            child: AppNoticeHost(child: child!),
+          ),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: InteractiveDynamicPostCard(post: value ?? post),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  for (final width in [320.0, 360.0, 600.0]) {
+    testWidgets('comment decoration stays beside the avatar at $width pixels', (
+      tester,
+    ) async {
+      comments.items = [
+        CommentEntry(
+          id: '50',
+          author: '十六點半到家',
+          message: '负担走了，真是一身轻松啊',
+          level: 6,
+          vipLabel: '年度大会员',
+          publishedAt: DateTime.now().subtract(const Duration(minutes: 43)),
+          ipLocation: 'IP属地：天津',
+          decorationImageUrl: Uri.https('i0.hdslb.com', '/card.png'),
+          decorationFanNumber: '000006',
+        ),
+      ];
+      await show(tester, width: width);
+      await tester.tap(findMaterialTooltip('Xem bình luận'));
+      await tester.pumpAndSettle();
+      final panel = find.byType(CommentsPanel);
+      final avatar = tester.getRect(
+        find.descendant(of: panel, matching: find.byType(NetworkAvatar)),
+      );
+      final decoration = tester.getRect(find.byType(CommentAuthorDecoration));
+      final header = tester.getRect(find.byType(CommentAuthorHeader));
+      final author = tester.getRect(find.text('十六點半到家'));
+      final body = tester.getRect(find.text('负担走了，真是一身轻松啊'));
+      expect(decoration.center.dy, closeTo(avatar.center.dy, .01));
+      expect(avatar.center.dy, closeTo(header.center.dy, .01));
+      expect(author.top, greaterThanOrEqualTo(header.top));
+      expect(decoration.left, greaterThan(author.right));
+      expect(body.left, closeTo(author.left, .01));
+      expect(body.top, greaterThanOrEqualTo(decoration.bottom));
+      expect(body.top, greaterThan(avatar.bottom));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('iOS Back closes a dynamic comment thread before its dialog', (
+    tester,
+  ) async {
+    comments.items = const [
+      CommentEntry(id: '50', author: '评论作者', message: '一级评论', replyCount: 3),
+    ];
+    await show(tester, width: 390);
+    await tester.tap(findMaterialTooltip('Xem bình luận'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('共 3 条回复 ›'));
+    await tester.pumpAndSettle();
+    expect(find.text('Chi tiết bình luận'), findsOneWidget);
+
+    await tester.dragFrom(const Offset(5, 300), const Offset(240, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Chi tiết bình luận'), findsNothing);
+    expect(find.text('一级评论'), findsOneWidget);
+
+    await tester.dragFrom(const Offset(5, 300), const Offset(240, 0));
+    await tester.pumpAndSettle();
+    expect(find.byType(CommentsPanel), findsNothing);
+    expect(findMaterialTooltip('Xem bình luận'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('video link in dynamic comments closes dialog and navigates', (
+    tester,
+  ) async {
+    const url = 'https://b23.tv/BV117BkBsEWw';
+    comments.items = const [
+      CommentEntry(id: '50', author: '评论作者', message: url),
+    ];
+    final videos = <VideoId>[];
+    await show(tester, onOpenCommentVideo: videos.add);
+    await tester.tap(findMaterialTooltip('Xem bình luận'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CommentsPanel), findsOneWidget);
+    await tester.tapOnText(find.textRange.ofSubstring(url));
+    await tester.pumpAndSettle();
+    expect(videos, [const VideoId('BV117BkBsEWw')]);
+    expect(find.byType(CommentsPanel), findsNothing);
+    expect(find.byType(Dialog), findsNothing);
+    expect(comments.writes, isEmpty);
+  });
+
+  testWidgets(
+    'card likes and cancels, opens typed comments, and sends directed replies',
+    (tester) async {
+      await show(tester);
+      await tester.tap(findMaterialTooltip('Thích cập nhật'));
+      await tester.pumpAndSettle();
+      expect(repository.likes, [('100', true)]);
+      expect(findMaterialTooltip('Hủy trạng thái thích'), findsOneWidget);
+      await tester.tap(findMaterialTooltip('Hủy trạng thái thích'));
+      await tester.pumpAndSettle();
+      expect(repository.likes.last, ('100', false));
+      await tester.tap(findMaterialTooltip('Xem bình luận'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CommentsPanel), findsOneWidget);
+      expect(findMaterialTooltip('Chọn biểu tượng cảm xúc'), findsNothing);
+      expect(find.text('Xuất bản'), findsNothing);
+      expect(types, [CommentTargetType.album]);
+      expect(comments.reads, ['11']);
+      expect(find.text('测试评论'), findsOneWidget);
+      expect(find.textContaining('楼中楼回复'), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('Thích và bình luận'));
+      await tester.pumpAndSettle();
+      expect(comments.likes, [('11', '50', true)]);
+      await tester.tap(find.bySemanticsLabel('Trả lời bình luận'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '回复内容');
+      await tester.pump();
+      await tester.tap(find.text('Xuất bản'));
+      await tester.pumpAndSettle();
+      expect(comments.writes.single, ('11', '回复内容', '50', '50'));
+      await tester.tap(findMaterialTooltip('Đóng'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CommentsPanel), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('copy is available to guests and opening share never publishes', (
+    tester,
+  ) async {
+    auth.change(const AuthState());
+    final clipboard = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    await show(tester);
+    await tester.tap(findMaterialTooltip('Chia sẻ bài đăng'));
+    await tester.pumpAndSettle();
+    expect(repository.reposts, isEmpty);
+    await tester.tap(find.text('Sao chép liên kết động'));
+    await tester.pumpAndSettle();
+    expect(clipboard, ['https://t.bilibili.com/100']);
+    await tester.tap(find.text('Chuyển tiếp sau khi đăng nhập'));
+    await tester.pumpAndSettle();
+    expect(repository.reposts, isEmpty);
+    expect(find.text('Vui lòng đăng nhập để thực hiện'), findsOneWidget);
+  });
+
+  testWidgets(
+    'repost submits the retained draft only on Publish and keeps uncertain draft',
+    (tester) async {
+      await show(tester);
+      await tester.tap(findMaterialTooltip('Chia sẻ bài đăng'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '保留转发草稿');
+      repository.error = const DynamicWriteUncertain();
+      await tester.tap(find.text('Đăng lại bài'));
+      await tester.pumpAndSettle();
+      expect(repository.reposts, [('100', '保留转发草稿')]);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        '保留转发草稿',
+      );
+      expect(find.text('Tôi đã kiểm tra kết quả và cho phép chuyển tiếp lại'), findsOneWidget);
+      repository.error = null;
+      await tester.tap(find.text('Tôi đã kiểm tra kết quả và cho phép chuyển tiếp lại'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Đăng lại bài'));
+      await tester.pumpAndSettle();
+      expect(repository.reposts, hasLength(2));
+      expect(find.byType(Dialog), findsNothing);
+    },
+  );
+
+  testWidgets('same signed-in account switch clears the comment draft', (
+    tester,
+  ) async {
+    await show(tester);
+    await tester.tap(findMaterialTooltip('Xem bình luận'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '账号七的草稿');
+    comments.accountScope = 'user:8';
+    comments.sessionEpoch++;
+    repository.accountScope = 'user:8';
+    repository.sessionEpoch++;
+    auth.change(const AuthState(status: AuthStatus.signedIn, mid: '8'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      isEmpty,
+    );
+    expect(comments.writes, isEmpty);
+  });
+
+  for (final width in [320.0, 375.0]) {
+    testWidgets('share and comments fit $width with doubled text', (
+      tester,
+    ) async {
+      await show(tester, width: width, scale: 2);
+      await tester.tap(findMaterialTooltip('Chia sẻ bài đăng'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(findMaterialTooltip('Đóng'));
+      await tester.pumpAndSettle();
+      await tester.tap(findMaterialTooltip('Xem bình luận'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('missing comment target is resolved from detail before opening', (
+    tester,
+  ) async {
+    repository.loaded = post;
+    await show(
+      tester,
+      value: DynamicPost(id: '100', text: '无目标'),
+    );
+    await tester.tap(findMaterialTooltip('Xem bình luận'));
+    await tester.pumpAndSettle();
+    expect(comments.reads, ['11']);
+    expect(types, [CommentTargetType.album]);
+    expect(comments.writes, isEmpty);
+  });
+
+  testWidgets(
+    'wide detail places post left and comments right, resizing retains the draft and replies',
+    (tester) async {
+      await show(tester, width: 1280);
+      await tester.tap(findMaterialTooltip('Xem chi tiết động'));
+      await tester.pumpAndSettle();
+      final dialog = find.byType(Dialog);
+      final content = find.descendant(of: dialog, matching: find.text('动态正文'));
+      final panel = find.byType(CommentsPanel);
+      expect(
+        tester.getRect(content).right,
+        lessThan(tester.getRect(panel).left),
+      );
+      final panelState = tester.state(panel);
+      await tester.tap(find.bySemanticsLabel('Trả lời bình luận'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '窗口缩放保留草稿');
+      await tester.binding.setSurfaceSize(const Size(375, 900));
+      await tester.pumpAndSettle();
+      expect(tester.state(panel), same(panelState));
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        '窗口缩放保留草稿',
+      );
+      expect(
+        tester.getRect(content).bottom,
+        lessThanOrEqualTo(tester.getRect(panel).top),
+      );
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      await tester.pumpAndSettle();
+      expect(tester.state(panel), same(panelState));
+      await tester.tap(find.text('Xuất bản'));
+      await tester.pumpAndSettle();
+      expect(comments.writes.single, ('11', '窗口缩放保留草稿', '50', '50'));
+      expect(comments.reads, ['11']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'narrow detail scrolls the whole post away and keeps comments reachable',
+    (tester) async {
+      await show(
+        tester,
+        width: 375,
+        value: DynamicPost(
+          id: '100',
+          text: List.filled(30, '长动态正文').join('\n'),
+          commentTarget: post.commentTarget,
+        ),
+      );
+      await tester.tap(findMaterialTooltip('Xem chi tiết động'));
+      await tester.pumpAndSettle();
+      final nested = find.descendant(
+        of: find.byType(DynamicDetailLayout),
+        matching: find.byType(NestedScrollView),
+      );
+      final state = tester.state<NestedScrollViewState>(nested);
+      expect(state.outerController.position.maxScrollExtent, greaterThan(500));
+      await tester.drag(nested, const Offset(0, -1600));
+      await tester.pumpAndSettle();
+      expect(state.outerController.offset, greaterThan(500));
+      expect(find.text('测试评论'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('closed comments still allow reading content in detail', (
+    tester,
+  ) async {
+    await show(
+      tester,
+      value: DynamicPost(id: 'closed', text: '仅展示正文', commentForbidden: true),
+    );
+    await tester.tap(findMaterialTooltip('Xem chi tiết động'));
+    await tester.pumpAndSettle();
+    expect(find.text('Bình luận đã bị đóng cho bài viết này'), findsOneWidget);
+    expect(find.byType(CommentsPanel), findsNothing);
+    expect(comments.reads, isEmpty);
+    expect(repository.likes, isEmpty);
+    expect(repository.reposts, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('closing the card during a like ignores the late completion', (
+    tester,
+  ) async {
+    await show(tester);
+    repository.pendingLike = Completer<void>();
+    await tester.tap(findMaterialTooltip('Thích cập nhật'));
+    await tester.pumpWidget(const SizedBox());
+    repository.pendingLike!.complete();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+    'comment composer remains usable above a keyboard with enlarged text',
+    (tester) async {
+      await show(tester, width: 375, height: 700, scale: 2, keyboardInset: 300);
+      await tester.tap(findMaterialTooltip('Xem bình luận'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '第一行\n第二行\n第三行\n第四行');
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Xuất bản'), findsOneWidget);
+      await tester.ensureVisible(find.text('Xuất bản'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Xuất bản'));
+      await tester.pumpAndSettle();
+      expect(comments.writes.single.$2, '第一行\n第二行\n第三行\n第四行');
+    },
+  );
+}

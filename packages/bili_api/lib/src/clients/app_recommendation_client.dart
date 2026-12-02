@@ -1,0 +1,312 @@
+import '../api_client.dart';
+import '../models.dart';
+import '../models/app_recommendation_models.dart';
+import '../video_identifiers.dart';
+import '../app_profile.dart';
+
+final class AppRecommendationClient {
+  AppRecommendationClient(this.api);
+  final BiliApiClient api;
+
+  Future<ApiPage<ApiAppRecommendation>> load({
+    String cursor = '0',
+    ApiAppRecommendationLoadReason reason =
+        ApiAppRecommendationLoadReason.initial,
+    bool standardCover = true,
+    required String buvid,
+    String? accessToken,
+    String? appAccountMid,
+    ApiRequestContext? context,
+  }) async {
+    if (!RegExp(r'^-?[0-9]{1,19}$').hasMatch(cursor) ||
+        BigInt.parse(cursor) < -(BigInt.one << 63) ||
+        BigInt.parse(cursor) >= (BigInt.one << 63)) {
+      throw ArgumentError.value(cursor, 'cursor');
+    }
+    final active = api.boundedReadContext(context);
+    final device = await api.appDeviceInfo(context: active);
+    final data = await api.requestAppJson(
+      '/x/v2/feed/index',
+      {
+        'build': AndroidPhoneProfile.build,
+        'mobi_app': AndroidPhoneProfile.mobiApp,
+        'platform': 'android',
+        'c_locale': 'zh_CN',
+        's_locale': 'zh_CN',
+        'splash_id': '',
+        'channel': 'master',
+        'column': standardCover ? '2' : '1',
+        'device': 'phone',
+        'device_name': AndroidPhoneProfile.deviceName(device),
+        'device_type': '0',
+        'disable_rcmd': '0',
+        'flush': '${reason.flush}',
+        'idx': cursor,
+        'pull': '${reason.pull}',
+        if (reason == ApiAppRecommendationLoadReason.initial)
+          'open_event': 'cold',
+        'fnval': '976',
+        'fnver': '0',
+        'force_host': '2',
+        'fourk': '1',
+        'guidance': '0',
+        'https_url_req': '1',
+        'network': device.network,
+        'player_net': '1',
+        'qn': '32',
+        'recsys_mode': '0',
+        'voice_balance': '0',
+        'statistics': AndroidPhoneProfile.statistics,
+      },
+      endpoint: 'app_recommended',
+      buvid: buvid,
+      accessToken: accessToken,
+      appAccountMid: appAccountMid,
+      deviceInfo: device,
+      context: active,
+    );
+    final entries = data['items'];
+    if (entries is! List || entries.length > 100) {
+      throw const ApiFailure(ApiFailureCategory.protocol, 'app_recommended');
+    }
+    final items = <ApiAppRecommendation>[];
+    String? anchor;
+    for (final (index, entry) in entries.indexed) {
+      // Capture server context before card support, ads and user filtering.
+      if (anchor == null && entry is Map<String, Object?>) {
+        final value = entry['idx'];
+        final text = value is int || value is String ? '$value' : '';
+        final number = BigInt.tryParse(text);
+        if (RegExp(r'^-?[0-9]{1,19}$').hasMatch(text) &&
+            number != null &&
+            number >= -(BigInt.one << 63) &&
+            number < (BigInt.one << 63)) {
+          anchor = text;
+        }
+      }
+      if (entry is! Map<String, Object?> ||
+          entry['card_goto'] == 'ad_av' ||
+          entry['card_goto'] == 'ad_web_s' ||
+          entry['ad_info'] != null ||
+          entry['can_play'] != 1) {
+        continue;
+      }
+      final item = _parse(entry, index + 1, standardCover: standardCover);
+      if (item != null) items.add(item);
+    }
+    return ApiPage(
+      List.unmodifiable(items),
+      hasMore: entries.isNotEmpty,
+      nextCursor: anchor,
+    );
+  }
+
+  Future<void> feedback({
+    required String aid,
+    required String buvid,
+    required String accessToken,
+    String goto = 'av',
+    ApiAppFeedbackReason? reason,
+    required bool undo,
+    ApiRequestContext? context,
+  }) async {
+    if (!RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(aid) ||
+        !RegExp(r'^[a-zA-Z][a-zA-Z0-9_]{0,63}$').hasMatch(goto) ||
+        (!undo && reason == null)) {
+      throw ArgumentError('Missing App feedback identity');
+    }
+    await api.requestAppJson(
+      undo ? '/x/feed/dislike/cancel' : '/x/feed/dislike',
+      {
+        'id': aid,
+        'goto': goto,
+        'build': '1',
+        'mobi_app': 'android',
+        if (!undo && reason != null)
+          (reason.kind == ApiAppFeedbackKind.dislike
+                  ? 'reason_id'
+                  : 'feedback_id'):
+              reason.id,
+      },
+      endpoint: undo ? 'app_feedback_undo' : 'app_feedback',
+      buvid: buvid,
+      accessToken: accessToken,
+      context: context,
+    );
+  }
+
+  static ApiAppRecommendation? _parse(
+    Map<String, Object?> entry,
+    int position, {
+    required bool standardCover,
+  }) {
+    final player = _map(entry['player_args']);
+    final args = _map(entry['args']);
+    final cardGoto = entry['card_goto'];
+    final param = _id(entry['param']);
+    if (cardGoto is! String ||
+        !RegExp(r'^[a-zA-Z][a-zA-Z0-9_]{0,63}$').hasMatch(cardGoto) ||
+        param == null) {
+      return null;
+    }
+    final isVideo =
+        cardGoto == 'av' ||
+        cardGoto == 'inline_av_v2' ||
+        cardGoto == 'vertical_av';
+    // Non-video params identify episodes/dynamics, not AV archives.
+    final aid = _id(player['aid']) ?? (isVideo ? param : null);
+    final suppliedBvid = entry['bvid'];
+    final String? bvid;
+    if (!isVideo) {
+      bvid = '';
+    } else if (suppliedBvid is String &&
+        RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(suppliedBvid)) {
+      bvid = suppliedBvid;
+    } else {
+      bvid = aid == null ? null : VideoIdentifiers.bvidFromAid(aid);
+    }
+    final title = entry['title'];
+    if (bvid == null || title is! String || title.trim().isEmpty) return null;
+    final reason = _text(entry['rcmd_reason']);
+    final followReason = const {'Đã theo dõi', 'Theo dõi mới'}.contains(reason);
+    final followed =
+        entry['is_followed'] == 1 ||
+        entry['is_followed'] == true ||
+        followReason;
+    final reasons = <ApiAppFeedbackReason>[];
+    final groups = entry['three_point_v2'];
+    if (groups is List) {
+      for (final group in groups.take(10)) {
+        final map = _map(group);
+        final kind = switch (map['type']) {
+          'dislike' => ApiAppFeedbackKind.dislike,
+          'feedback' => ApiAppFeedbackKind.feedback,
+          _ => null,
+        };
+        final values = map['reasons'];
+        if (kind == null || values is! List) continue;
+        for (final value in values.take(20)) {
+          final item = _map(value), id = _id(_map(value)['id']);
+          final name = item['name'];
+          if (id != null &&
+              name is String &&
+              name.trim().isNotEmpty &&
+              name.length <= 100 &&
+              reasons.length < 40 &&
+              !reasons.any((item) => item.id == id && item.kind == kind)) {
+            reasons.add(ApiAppFeedbackReason(id: id, name: name, kind: kind));
+          }
+        }
+      }
+    }
+    final seconds = _integer(player['duration']);
+    final navigation = entry['uri'] is String
+        ? Uri.tryParse(entry['uri'] as String)
+        : null;
+    String? track(Object? value) =>
+        value is String &&
+            value.isNotEmpty &&
+            value.length <= 2048 &&
+            !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)
+        ? value
+        : null;
+    String? label(Object? value) =>
+        value is String && value.length <= 64 ? track(value) : null;
+    final trackValues = navigation?.queryParametersAll['trackid'];
+    final cover = _image(entry['cover']);
+    // Pegasus supplies the small card's cover in the requested layout.
+    final smallCover = standardCover && entry['card_type'] == 'small_cover_v2';
+    return ApiAppRecommendation(
+      aid: aid,
+      cardGoto: cardGoto,
+      goto: label(entry['goto']),
+      cardType: label(entry['card_type']),
+      responsePosition: position,
+      cardTrackId: track(entry['track_id']),
+      clickTrackId: track(args['track_id']),
+      param: param,
+      navigationUri: navigation,
+      trackId:
+          (trackValues?.length == 1 ? track(trackValues?.single) : null) ??
+          track(entry['track_id']),
+      reasons: List.unmodifiable(reasons),
+      video: ApiVideoSummary(
+        bvid: bvid,
+        title: title,
+        coverUrl: cover,
+        cover43Url: _image(entry['cover43']) ?? (smallCover ? cover : null),
+        ownerName: isVideo
+            ? _text(args['up_name']) ??
+                  _text(_map(entry['up_args'])['up_name']) ??
+                  ''
+            : (_map(entry['desc_button'])['text'] is String
+                  ? _map(entry['desc_button'])['text'] as String
+                  : ''),
+        ownerMid: _id(args['up_id']),
+        previewCid: _id(player['cid']),
+        duration: Duration(
+          seconds: seconds != null && seconds >= 0 && seconds <= 604800
+              ? seconds
+              : 0,
+        ),
+        playCount: _count(entry['cover_left_text_1']),
+        danmakuCount: _count(entry['cover_left_text_2']),
+        publishedAt: _publishedAt(entry['pubdate']),
+        categoryName: args['tname'] is String ? args['tname'] as String : null,
+        isFollowed: followed ? true : null,
+        recommendationReason: followReason || reason == 'Màn hình dọc' ? null : reason,
+      ),
+    );
+  }
+
+  static Map<String, Object?> _map(Object? value) =>
+      value is Map<String, Object?> ? value : const {};
+  static String? _text(Object? value) =>
+      value is String && value.trim().isNotEmpty ? value.trim() : null;
+  static int? _integer(Object? value) => value is int
+      ? value
+      : value is String
+      ? int.tryParse(value)
+      : null;
+  static DateTime? _publishedAt(Object? value) {
+    final seconds = _integer(value);
+    if (seconds == null || seconds <= 0 || seconds > 8640000000000) return null;
+    return DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
+  }
+
+  static String? _id(Object? value) {
+    final text = value is int || value is String ? '$value' : '';
+    return RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(text) ? text : null;
+  }
+
+  static int? _count(Object? value) {
+    if (value is int) return value >= 0 ? value : null;
+    if (value is! String || value.length > 32) return null;
+    final match = RegExp(
+      r'^(\d+(?:\.\d+)?)\s*(10,000|100,000,000)?$',
+    ).firstMatch(value.trim());
+    if (match == null) return null;
+    final parsed = double.tryParse(match[1]!);
+    final factor = switch (match[2]) {
+      'vạn' => 10000,
+      'trăm triệu' => 100000000,
+      _ => 1,
+    };
+    final total = parsed == null ? null : parsed * factor;
+    return total != null && total.isFinite && total <= 9007199254740991
+        ? total.round()
+        : null;
+  }
+
+  static Uri? _image(Object? value) {
+    if (value is! String) return null;
+    final uri = Uri.tryParse(value.startsWith('//') ? 'https:$value' : value);
+    if (uri == null ||
+        uri.userInfo.isNotEmpty ||
+        !const ['http', 'https'].contains(uri.scheme) ||
+        !(uri.host == 'hdslb.com' || uri.host.endsWith('.hdslb.com'))) {
+      return null;
+    }
+    return uri.replace(scheme: 'https');
+  }
+}

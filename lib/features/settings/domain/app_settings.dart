@@ -1,0 +1,830 @@
+import 'package:bili_player/android_audio_output.dart';
+export 'package:bili_player/android_audio_output.dart';
+import 'package:bili_player/playback_cache_limits.dart';
+
+import '../../../domain/playback_rates.dart';
+import '../../../domain/app_orientation.dart';
+export '../../../domain/app_orientation.dart';
+import '../../../domain/app_icon.dart';
+export '../../../domain/app_icon.dart';
+import '../../../domain/audio_normalization.dart';
+export '../../../domain/audio_normalization.dart'
+    show AudioNormalizationMode, AudioNormalizationLabel;
+import '../../../domain/video_codec.dart';
+import '../../../domain/video_quality.dart';
+import '../../../domain/audio_quality.dart';
+import '../../../domain/live_stream_preference.dart';
+import '../../../domain/media_cdn.dart';
+import '../../../domain/playback_mode.dart';
+import 'shortcut_settings.dart';
+import '../../../domain/recommendation_settings.dart';
+import '../../../domain/responsive_layout_settings.dart';
+import '../../../domain/wheel_scroll_animation.dart';
+export '../../../domain/wheel_scroll_animation.dart';
+
+export '../../../domain/video_codec.dart';
+export '../../../domain/video_quality.dart';
+export '../../../domain/audio_quality.dart';
+export '../../../domain/live_stream_preference.dart';
+export '../../../domain/media_cdn.dart' show MediaCdnPreference;
+export '../../../domain/playback_mode.dart';
+
+enum AppThemePreference { system, light, dark }
+
+enum WorkspaceNavigationMode { singlePage, multipleTabs, dualTabs }
+
+enum NavigationBarMode { automatic, bottom, sidebar }
+
+enum SidebarStyle { automatic, expanded, compact }
+
+enum DynamicPageTab { dynamic, videoDynamic }
+
+enum PlayerControlsMode { click, dynamic }
+
+enum AppFontPreference { douyinSans, harmonyOsSans, system, installed }
+
+enum InterfaceScalePreference {
+  automatic(null),
+  percent75(75),
+  percent90(90),
+  percent100(100),
+  percent110(110),
+  percent125(125),
+  percent150(150),
+  percent175(175),
+  percent200(200),
+  percent250(250),
+  percent300(300);
+
+  const InterfaceScalePreference(this.percent);
+  final int? percent;
+
+  static InterfaceScalePreference fromPercent(Object? value) =>
+      values.where((item) => item.percent == value).firstOrNull ?? automatic;
+}
+
+enum DanmakuFontPreference { system, harmonyOsSans, installed, douyinSans }
+
+enum SubtitleFontPreference {
+  interface(null),
+  system(AppFontPreference.system),
+  harmonyOsSans(AppFontPreference.harmonyOsSans),
+  douyinSans(AppFontPreference.douyinSans),
+  installed(AppFontPreference.installed);
+
+  const SubtitleFontPreference(this.preference);
+  final AppFontPreference? preference;
+}
+
+extension AppFontFamily on AppFontPreference {
+  String? resolveFamily(String installedFamily) => switch (this) {
+    AppFontPreference.douyinSans => 'Douyin Sans',
+    AppFontPreference.harmonyOsSans => 'HarmonyOS Sans',
+    AppFontPreference.system => null,
+    AppFontPreference.installed =>
+      installedFamily.isEmpty ? null : installedFamily,
+  };
+}
+
+extension DanmakuFontFamily on DanmakuFontPreference {
+  String? resolveFamily(String installedFamily) => switch (this) {
+    DanmakuFontPreference.douyinSans => 'Douyin Sans',
+    DanmakuFontPreference.harmonyOsSans => 'HarmonyOS Sans',
+    DanmakuFontPreference.system => null,
+    DanmakuFontPreference.installed =>
+      installedFamily.isEmpty ? null : installedFamily,
+  };
+}
+
+enum DanmakuStylePreference { shadow, stroke, plain }
+
+enum SponsorBlockMode { disabled, manual, automatic }
+
+enum PlaybackBackendPreference { mediaKit }
+
+enum AndroidVideoOutputPreference { renderedTexture, directTexture }
+
+typedef PlaybackCacheSettings = ({
+  int videoForwardMiB,
+  int videoBackwardMiB,
+  int liveForwardMiB,
+});
+
+final class AppSettings {
+  static const defaultFont = AppFontPreference.harmonyOsSans;
+  static const defaultSidebarStyle = SidebarStyle.compact;
+  static const defaultFeaturedOverlayBackgroundOpacity = 54.0;
+
+  static const defaultPlaybackCache = (
+    videoForwardMiB: defaultForwardCacheMiB,
+    videoBackwardMiB: defaultVodBackwardCacheMiB,
+    liveForwardMiB: defaultForwardCacheMiB,
+  );
+
+  AppSettings({
+    this.recommendations = const RecommendationSettings.defaults(),
+    this.shortcuts = const ShortcutSettings.defaults(),
+    this.theme = AppThemePreference.system,
+    this.orientation = AppOrientationPreference.automatic,
+    this.appIcon = AppIconPreference.bilisail,
+    this.navigationMode = WorkspaceNavigationMode.dualTabs,
+    this.predictiveBackEnabled = true,
+    this.closeTabOnMiddleClick = false,
+    this.closeTabOnRightClick = false,
+    this.closeTabOnDoubleClick = false,
+    this.navigationBarMode = NavigationBarMode.automatic,
+    this.showFeaturedNavigation = true,
+    this.sidebarStyle = defaultSidebarStyle,
+    this.sidebarCollapsed = false,
+    this.responsiveLayout = const ResponsiveLayoutSettings.defaults(),
+    this.defaultDynamicTab = DynamicPageTab.dynamic,
+    this.allowConcurrentPlayback = false,
+    this.font = defaultFont,
+    this.interfaceScale = InterfaceScalePreference.automatic,
+    this.systemFontFamily = '',
+    this.cacheImages = true,
+    this.recordSearchHistory = true,
+    this.checkPrereleaseUpdates = false,
+    this.wheelDampingRatio = 1.3,
+    this.wheelScrollAnimation = defaultWheelScrollAnimation,
+    this.chromiumScrollCurve = ChromiumScrollCurve.easeInOut,
+    this.wheelScrollDistanceMultiplier = 1,
+    this.wheelScrollDurationMultiplier = defaultWheelScrollDurationMultiplier,
+    this.danmakuEnabled = true,
+    this.danmakuShowVip = true,
+    this.danmakuOpacity = 0.8,
+    this.danmakuFontScale = 1.0,
+    this.danmakuSendStyle = (mode: 1, color: 0xffffff, colorful: false),
+    this.autoPlay = true,
+    this.backgroundPlayback = true,
+    this.defaultShowComments = false,
+    this.autoCollapsePlaybackSidebar = false,
+    this.videoCardHoverPlayback = true,
+    bool? continuousPlayback,
+    this.continuousRelatedPlayback = false,
+    PlaybackMode? playbackMode,
+    this.resumePlayback = true,
+    this.autoSkipPgcIntroOutro = false,
+    this.showCollapsedProgress = true,
+    this.highEnergyProgressEnabled = false,
+    this.playerControlsMode = PlayerControlsMode.click,
+    this.featuredOverlayBackgroundOpacity =
+        defaultFeaturedOverlayBackgroundOpacity,
+    this.fullscreenSwipeControls = true,
+    this.playerFullscreenGestureReverse = false,
+    this.playerFullscreenGesture = true,
+    this.playerShrinkVideo = true,
+    this.preferredQuality = 80,
+    this.preferredLiveQuality = networkLiveQuality,
+    this.liveStreamPreference = LiveStreamPreference.automatic,
+    this.preferredAudioQuality = AudioQualityPreference.aac192,
+    this.preferredVideoCodec = VideoCodecPreference.h264,
+    this.mediaCdn = MediaCdnPreference.automatic,
+    this.videoDecoding = VideoDecodingPreference.automatic,
+    this.playbackBackend = PlaybackBackendPreference.mediaKit,
+    this.androidVideoOutput = AndroidVideoOutputPreference.renderedTexture,
+    this.androidAudioOutput = defaultAndroidAudioOutput,
+    this.playbackCache = defaultPlaybackCache,
+    this.defaultPlaybackRate = 1.0,
+    List<double> playbackRates = PlaybackRates.values,
+    this.rememberPlaybackRate = true,
+    this.defaultVolume = 100.0,
+    this.rememberVolumeGlobally = false,
+    this.audioNormalization = AudioNormalizationMode.off,
+    this.danmakuArea = 0.75,
+    this.danmakuTopMargin = 0,
+    this.danmakuLineSpacing = 5,
+    this.danmakuSpeed = 1.0,
+    this.danmakuMaxPerSecond = 20,
+    this.danmakuMaxOnScreen = 0,
+    this.danmakuScrollEnabled = true,
+    this.danmakuTopEnabled = true,
+    this.danmakuBottomEnabled = true,
+    this.danmakuFont = DanmakuFontPreference.harmonyOsSans,
+    this.danmakuSystemFontFamily = '',
+    this.danmakuBold = false,
+    this.danmakuStyle = DanmakuStylePreference.shadow,
+    this.danmakuMergeDuplicates = false,
+    this.danmakuBlockColored = false,
+    this.danmakuMinimumWeight = 0,
+    this.danmakuOffset = Duration.zero,
+    List<String> danmakuBlockedWords = const [],
+    this.subtitlesEnabled = false,
+    this.subtitleFont = SubtitleFontPreference.interface,
+    this.subtitleSystemFontFamily = '',
+    this.subtitleFontScale = 1.0,
+    this.subtitleBackgroundOpacity = 0.45,
+    this.subtitleBottomPadding = 24.0,
+    this.sponsorBlockMode = SponsorBlockMode.manual,
+    this.sponsorBlockBottomPadding = 120.0,
+    List<String> sponsorBlockCategories = supportedSponsorCategories,
+  }) : playbackMode =
+           playbackMode ??
+           (continuousPlayback == true || continuousRelatedPlayback
+               ? PlaybackMode.continuous
+               : PlaybackMode.pause),
+       continuousPlayback =
+           continuousPlayback ?? playbackMode == PlaybackMode.continuous,
+       playbackRates = PlaybackRates.normalize(playbackRates),
+       _danmakuBlockedWords = List.unmodifiable(danmakuBlockedWords),
+       _sponsorBlockCategories = List.unmodifiable(sponsorBlockCategories);
+
+  /// Constant defaults have no caller-owned collection inputs.
+  const AppSettings.defaults({
+    this.orientation = AppOrientationPreference.automatic,
+    this.recommendations = const RecommendationSettings.defaults(),
+    this.shortcuts = const ShortcutSettings.defaults(),
+    this.navigationMode = WorkspaceNavigationMode.dualTabs,
+    this.predictiveBackEnabled = true,
+    this.closeTabOnMiddleClick = false,
+    this.closeTabOnRightClick = false,
+    this.closeTabOnDoubleClick = false,
+    this.navigationBarMode = NavigationBarMode.automatic,
+    this.showFeaturedNavigation = true,
+    this.sidebarStyle = defaultSidebarStyle,
+    this.sidebarCollapsed = false,
+    this.responsiveLayout = const ResponsiveLayoutSettings.defaults(),
+    this.defaultDynamicTab = DynamicPageTab.dynamic,
+    this.allowConcurrentPlayback = false,
+    this.videoCardHoverPlayback = true,
+    this.highEnergyProgressEnabled = false,
+    this.danmakuArea = 0.75,
+    this.danmakuFontScale = 1.0,
+    this.playerControlsMode = PlayerControlsMode.click,
+    this.featuredOverlayBackgroundOpacity =
+        defaultFeaturedOverlayBackgroundOpacity,
+    this.fullscreenSwipeControls = true,
+    this.playerFullscreenGestureReverse = false,
+    this.playerFullscreenGesture = true,
+    this.playerShrinkVideo = true,
+  }) : theme = AppThemePreference.system,
+       appIcon = AppIconPreference.bilisail,
+       font = defaultFont,
+       interfaceScale = InterfaceScalePreference.automatic,
+       systemFontFamily = '',
+       cacheImages = true,
+       recordSearchHistory = true,
+       checkPrereleaseUpdates = false,
+       wheelDampingRatio = 1.3,
+       wheelScrollAnimation = defaultWheelScrollAnimation,
+       chromiumScrollCurve = ChromiumScrollCurve.easeInOut,
+       wheelScrollDistanceMultiplier = 1,
+       wheelScrollDurationMultiplier = defaultWheelScrollDurationMultiplier,
+       danmakuEnabled = true,
+       danmakuShowVip = true,
+       danmakuOpacity = 0.8,
+       danmakuSendStyle = (mode: 1, color: 0xffffff, colorful: false),
+       autoPlay = true,
+       backgroundPlayback = true,
+       defaultShowComments = false,
+       autoCollapsePlaybackSidebar = false,
+       continuousPlayback = false,
+       continuousRelatedPlayback = false,
+       playbackMode = PlaybackMode.pause,
+       resumePlayback = true,
+       showCollapsedProgress = true,
+       preferredQuality = 80,
+       preferredLiveQuality = networkLiveQuality,
+       liveStreamPreference = LiveStreamPreference.automatic,
+       preferredAudioQuality = AudioQualityPreference.aac192,
+       preferredVideoCodec = VideoCodecPreference.h264,
+       mediaCdn = MediaCdnPreference.automatic,
+       videoDecoding = VideoDecodingPreference.automatic,
+       playbackBackend = PlaybackBackendPreference.mediaKit,
+       androidVideoOutput = AndroidVideoOutputPreference.renderedTexture,
+       androidAudioOutput = defaultAndroidAudioOutput,
+       playbackCache = defaultPlaybackCache,
+       defaultPlaybackRate = 1.0,
+       playbackRates = PlaybackRates.values,
+       rememberPlaybackRate = true,
+       defaultVolume = 100.0,
+       rememberVolumeGlobally = false,
+       audioNormalization = AudioNormalizationMode.off,
+       danmakuTopMargin = 0,
+       danmakuLineSpacing = 5,
+       danmakuSpeed = 1.0,
+       danmakuMaxPerSecond = 20,
+       danmakuMaxOnScreen = 0,
+       danmakuScrollEnabled = true,
+       danmakuTopEnabled = true,
+       danmakuBottomEnabled = true,
+       danmakuFont = DanmakuFontPreference.harmonyOsSans,
+       danmakuSystemFontFamily = '',
+       danmakuBold = false,
+       danmakuStyle = DanmakuStylePreference.shadow,
+       danmakuMergeDuplicates = false,
+       danmakuBlockColored = false,
+       danmakuMinimumWeight = 0,
+       danmakuOffset = Duration.zero,
+       subtitlesEnabled = false,
+       subtitleFont = SubtitleFontPreference.interface,
+       subtitleSystemFontFamily = '',
+       subtitleFontScale = 1.0,
+       subtitleBackgroundOpacity = 0.45,
+       subtitleBottomPadding = 24.0,
+       sponsorBlockMode = SponsorBlockMode.manual,
+       autoSkipPgcIntroOutro = false,
+       sponsorBlockBottomPadding = 120.0,
+       _danmakuBlockedWords = const [],
+       _sponsorBlockCategories = supportedSponsorCategories;
+
+  final ShortcutSettings shortcuts;
+  final RecommendationSettings recommendations;
+  final AppThemePreference theme;
+  final AppOrientationPreference orientation;
+  final AppIconPreference appIcon;
+  final WorkspaceNavigationMode navigationMode;
+  final bool predictiveBackEnabled;
+  final bool closeTabOnMiddleClick;
+  final bool closeTabOnRightClick;
+  final bool closeTabOnDoubleClick;
+  final NavigationBarMode navigationBarMode;
+  final bool showFeaturedNavigation;
+  final SidebarStyle sidebarStyle;
+  final bool sidebarCollapsed;
+  final ResponsiveLayoutSettings responsiveLayout;
+  final DynamicPageTab defaultDynamicTab;
+  final bool allowConcurrentPlayback;
+  bool get concurrentPlaybackEnabled =>
+      navigationMode == WorkspaceNavigationMode.multipleTabs &&
+      allowConcurrentPlayback;
+  final AppFontPreference font;
+  final InterfaceScalePreference interfaceScale;
+  final String systemFontFamily;
+  String? get fontFamily => font.resolveFamily(systemFontFamily);
+  final bool cacheImages;
+  final bool recordSearchHistory;
+  final bool checkPrereleaseUpdates;
+
+  /// Mouse-wheel spring damping ratio; 1 is critically damped.
+  final double wheelDampingRatio;
+  final WheelScrollAnimation wheelScrollAnimation;
+  final ChromiumScrollCurve chromiumScrollCurve;
+  final double wheelScrollDistanceMultiplier;
+  final double wheelScrollDurationMultiplier;
+  final bool danmakuEnabled;
+  final bool danmakuShowVip;
+  final double danmakuOpacity;
+  final double danmakuFontScale;
+  final ({int mode, int color, bool colorful}) danmakuSendStyle;
+  final bool autoPlay;
+  final bool backgroundPlayback;
+  final bool defaultShowComments;
+  final bool autoCollapsePlaybackSidebar;
+  final bool videoCardHoverPlayback;
+  final bool continuousPlayback;
+  final bool continuousRelatedPlayback;
+  final PlaybackMode playbackMode;
+  final bool resumePlayback;
+  final bool showCollapsedProgress;
+  final bool highEnergyProgressEnabled;
+  final PlayerControlsMode playerControlsMode;
+  final double featuredOverlayBackgroundOpacity;
+  final bool fullscreenSwipeControls;
+  final bool playerFullscreenGestureReverse;
+  final bool playerFullscreenGesture;
+  final bool playerShrinkVideo;
+  final int preferredQuality;
+  final int preferredLiveQuality;
+  final LiveStreamPreference liveStreamPreference;
+  final AudioQualityPreference preferredAudioQuality;
+  final VideoCodecPreference preferredVideoCodec;
+  final MediaCdnPreference mediaCdn;
+  final VideoDecodingPreference videoDecoding;
+  final PlaybackBackendPreference playbackBackend;
+
+  final AndroidVideoOutputPreference androidVideoOutput;
+  final AndroidAudioOutput androidAudioOutput;
+  final PlaybackCacheSettings playbackCache;
+
+  PlaybackCacheLimits playbackCacheLimits({required bool live}) => live
+      ? (forwardMiB: playbackCache.liveForwardMiB, backwardMiB: 0)
+      : (
+          forwardMiB: playbackCache.videoForwardMiB,
+          backwardMiB: playbackCache.videoBackwardMiB,
+        );
+
+  final double defaultPlaybackRate;
+  final List<double> playbackRates;
+  final bool rememberPlaybackRate;
+  final double defaultVolume;
+  final bool rememberVolumeGlobally;
+  final AudioNormalizationMode audioNormalization;
+  final double danmakuArea;
+
+  /// Distance from the video surface top, in Flutter logical pixels.
+  final double danmakuTopMargin;
+
+  /// Extra logical pixels between rows of text; zero lets them touch.
+  final double danmakuLineSpacing;
+  final double danmakuSpeed;
+  final int danmakuMaxPerSecond;
+
+  /// Zero keeps the renderer's fixed safety cap of 120 comments.
+  final int danmakuMaxOnScreen;
+  final bool danmakuScrollEnabled;
+  final bool danmakuTopEnabled;
+  final bool danmakuBottomEnabled;
+  final DanmakuFontPreference danmakuFont;
+  final String danmakuSystemFontFamily;
+  String? get danmakuFontFamily =>
+      danmakuFont.resolveFamily(danmakuSystemFontFamily);
+  final bool danmakuBold;
+  final DanmakuStylePreference danmakuStyle;
+  final bool danmakuMergeDuplicates;
+  final bool danmakuBlockColored;
+
+  /// Zero disables the server weight filter; missing weights are zero.
+  final int danmakuMinimumWeight;
+
+  /// Positive values delay comments; negative values show them earlier.
+  final Duration danmakuOffset;
+  final List<String> _danmakuBlockedWords;
+  List<String> get danmakuBlockedWords => _danmakuBlockedWords;
+  final bool subtitlesEnabled;
+  final SubtitleFontPreference subtitleFont;
+  final String subtitleSystemFontFamily;
+  String? get subtitleFontFamily =>
+      subtitleFont.preference?.resolveFamily(subtitleSystemFontFamily);
+  final double subtitleFontScale;
+  final double subtitleBackgroundOpacity;
+  final double subtitleBottomPadding;
+  final SponsorBlockMode sponsorBlockMode;
+  final bool autoSkipPgcIntroOutro;
+  final double sponsorBlockBottomPadding;
+  final List<String> _sponsorBlockCategories;
+  List<String> get sponsorBlockCategories => _sponsorBlockCategories;
+
+  AppSettings copyWith({
+    RecommendationSettings? recommendations,
+    ShortcutSettings? shortcuts,
+    AppThemePreference? theme,
+    AppOrientationPreference? orientation,
+    AppIconPreference? appIcon,
+    WorkspaceNavigationMode? navigationMode,
+    bool? predictiveBackEnabled,
+    bool? closeTabOnMiddleClick,
+    bool? closeTabOnRightClick,
+    bool? closeTabOnDoubleClick,
+    NavigationBarMode? navigationBarMode,
+    bool? showFeaturedNavigation,
+    SidebarStyle? sidebarStyle,
+    bool? sidebarCollapsed,
+    ResponsiveLayoutSettings? responsiveLayout,
+    DynamicPageTab? defaultDynamicTab,
+    bool? allowConcurrentPlayback,
+    AppFontPreference? font,
+    InterfaceScalePreference? interfaceScale,
+    String? systemFontFamily,
+    bool? cacheImages,
+    bool? recordSearchHistory,
+    bool? checkPrereleaseUpdates,
+    double? wheelDampingRatio,
+    WheelScrollAnimation? wheelScrollAnimation,
+    ChromiumScrollCurve? chromiumScrollCurve,
+    double? wheelScrollDistanceMultiplier,
+    double? wheelScrollDurationMultiplier,
+    bool? danmakuEnabled,
+    bool? danmakuShowVip,
+    double? danmakuOpacity,
+    double? danmakuFontScale,
+    ({int mode, int color, bool colorful})? danmakuSendStyle,
+    bool? autoPlay,
+    bool? backgroundPlayback,
+    bool? defaultShowComments,
+    bool? autoCollapsePlaybackSidebar,
+    bool? videoCardHoverPlayback,
+    bool? continuousPlayback,
+    bool? continuousRelatedPlayback,
+    PlaybackMode? playbackMode,
+    bool? resumePlayback,
+    bool? showCollapsedProgress,
+    bool? highEnergyProgressEnabled,
+    PlayerControlsMode? playerControlsMode,
+    double? featuredOverlayBackgroundOpacity,
+    bool? fullscreenSwipeControls,
+    bool? playerFullscreenGestureReverse,
+    bool? playerFullscreenGesture,
+    bool? playerShrinkVideo,
+    int? preferredQuality,
+    int? preferredLiveQuality,
+    LiveStreamPreference? liveStreamPreference,
+    AudioQualityPreference? preferredAudioQuality,
+    VideoCodecPreference? preferredVideoCodec,
+    MediaCdnPreference? mediaCdn,
+    VideoDecodingPreference? videoDecoding,
+    PlaybackBackendPreference? playbackBackend,
+    AndroidVideoOutputPreference? androidVideoOutput,
+    AndroidAudioOutput? androidAudioOutput,
+    PlaybackCacheSettings? playbackCache,
+    double? defaultPlaybackRate,
+    List<double>? playbackRates,
+    bool? rememberPlaybackRate,
+    double? defaultVolume,
+    bool? rememberVolumeGlobally,
+    AudioNormalizationMode? audioNormalization,
+    double? danmakuArea,
+    double? danmakuTopMargin,
+    double? danmakuLineSpacing,
+    double? danmakuSpeed,
+    int? danmakuMaxPerSecond,
+    int? danmakuMaxOnScreen,
+    bool? danmakuScrollEnabled,
+    bool? danmakuTopEnabled,
+    bool? danmakuBottomEnabled,
+    DanmakuFontPreference? danmakuFont,
+    String? danmakuSystemFontFamily,
+    bool? danmakuBold,
+    DanmakuStylePreference? danmakuStyle,
+    bool? danmakuMergeDuplicates,
+    bool? danmakuBlockColored,
+    int? danmakuMinimumWeight,
+    Duration? danmakuOffset,
+    List<String>? danmakuBlockedWords,
+    bool? subtitlesEnabled,
+    SubtitleFontPreference? subtitleFont,
+    String? subtitleSystemFontFamily,
+    double? subtitleFontScale,
+    double? subtitleBackgroundOpacity,
+    double? subtitleBottomPadding,
+    SponsorBlockMode? sponsorBlockMode,
+    bool? autoSkipPgcIntroOutro,
+    double? sponsorBlockBottomPadding,
+    List<String>? sponsorBlockCategories,
+  }) => AppSettings(
+    shortcuts: shortcuts ?? this.shortcuts,
+    recommendations: recommendations ?? this.recommendations,
+    theme: theme ?? this.theme,
+    orientation: orientation ?? this.orientation,
+    appIcon: appIcon ?? this.appIcon,
+    navigationMode: navigationMode ?? this.navigationMode,
+    predictiveBackEnabled: predictiveBackEnabled ?? this.predictiveBackEnabled,
+    closeTabOnMiddleClick: closeTabOnMiddleClick ?? this.closeTabOnMiddleClick,
+    closeTabOnRightClick: closeTabOnRightClick ?? this.closeTabOnRightClick,
+    closeTabOnDoubleClick: closeTabOnDoubleClick ?? this.closeTabOnDoubleClick,
+    navigationBarMode: navigationBarMode ?? this.navigationBarMode,
+    showFeaturedNavigation:
+        showFeaturedNavigation ?? this.showFeaturedNavigation,
+    sidebarStyle: sidebarStyle ?? this.sidebarStyle,
+    sidebarCollapsed: sidebarCollapsed ?? this.sidebarCollapsed,
+    responsiveLayout: responsiveLayout ?? this.responsiveLayout,
+    defaultDynamicTab: defaultDynamicTab ?? this.defaultDynamicTab,
+    allowConcurrentPlayback:
+        allowConcurrentPlayback ?? this.allowConcurrentPlayback,
+    font: font ?? this.font,
+    interfaceScale: interfaceScale ?? this.interfaceScale,
+    systemFontFamily: systemFontFamily ?? this.systemFontFamily,
+    cacheImages: cacheImages ?? this.cacheImages,
+    recordSearchHistory: recordSearchHistory ?? this.recordSearchHistory,
+    checkPrereleaseUpdates:
+        checkPrereleaseUpdates ?? this.checkPrereleaseUpdates,
+    wheelDampingRatio: wheelDampingRatio ?? this.wheelDampingRatio,
+    wheelScrollAnimation: wheelScrollAnimation ?? this.wheelScrollAnimation,
+    chromiumScrollCurve: chromiumScrollCurve ?? this.chromiumScrollCurve,
+    wheelScrollDistanceMultiplier:
+        wheelScrollDistanceMultiplier ?? this.wheelScrollDistanceMultiplier,
+    wheelScrollDurationMultiplier:
+        wheelScrollDurationMultiplier ?? this.wheelScrollDurationMultiplier,
+    danmakuEnabled: danmakuEnabled ?? this.danmakuEnabled,
+    danmakuShowVip: danmakuShowVip ?? this.danmakuShowVip,
+    danmakuOpacity: danmakuOpacity ?? this.danmakuOpacity,
+    danmakuFontScale: danmakuFontScale ?? this.danmakuFontScale,
+    danmakuSendStyle: danmakuSendStyle ?? this.danmakuSendStyle,
+    autoPlay: autoPlay ?? this.autoPlay,
+    backgroundPlayback: backgroundPlayback ?? this.backgroundPlayback,
+    defaultShowComments: defaultShowComments ?? this.defaultShowComments,
+    autoCollapsePlaybackSidebar:
+        autoCollapsePlaybackSidebar ?? this.autoCollapsePlaybackSidebar,
+    videoCardHoverPlayback:
+        videoCardHoverPlayback ?? this.videoCardHoverPlayback,
+    playbackMode:
+        playbackMode ??
+        (continuousPlayback != null
+            ? (continuousPlayback ||
+                      (continuousRelatedPlayback ??
+                          this.continuousRelatedPlayback)
+                  ? PlaybackMode.continuous
+                  : PlaybackMode.pause)
+            : continuousRelatedPlayback == true &&
+                  this.playbackMode == PlaybackMode.pause
+            ? PlaybackMode.continuous
+            : this.playbackMode),
+    continuousPlayback: playbackMode != null
+        ? playbackMode == PlaybackMode.continuous
+        : continuousPlayback ?? this.continuousPlayback,
+    continuousRelatedPlayback:
+        continuousRelatedPlayback ?? this.continuousRelatedPlayback,
+    resumePlayback: resumePlayback ?? this.resumePlayback,
+    showCollapsedProgress: showCollapsedProgress ?? this.showCollapsedProgress,
+    highEnergyProgressEnabled:
+        highEnergyProgressEnabled ?? this.highEnergyProgressEnabled,
+    playerControlsMode: playerControlsMode ?? this.playerControlsMode,
+    featuredOverlayBackgroundOpacity:
+        featuredOverlayBackgroundOpacity ??
+        this.featuredOverlayBackgroundOpacity,
+    playerFullscreenGestureReverse:
+        playerFullscreenGestureReverse ?? this.playerFullscreenGestureReverse,
+    playerFullscreenGesture:
+        playerFullscreenGesture ?? this.playerFullscreenGesture,
+    playerShrinkVideo: playerShrinkVideo ?? this.playerShrinkVideo,
+    fullscreenSwipeControls:
+        fullscreenSwipeControls ?? this.fullscreenSwipeControls,
+    preferredQuality: preferredQuality ?? this.preferredQuality,
+    preferredLiveQuality: preferredLiveQuality ?? this.preferredLiveQuality,
+    liveStreamPreference: liveStreamPreference ?? this.liveStreamPreference,
+    preferredAudioQuality: preferredAudioQuality ?? this.preferredAudioQuality,
+    preferredVideoCodec: preferredVideoCodec ?? this.preferredVideoCodec,
+    mediaCdn: mediaCdn ?? this.mediaCdn,
+    videoDecoding: videoDecoding ?? this.videoDecoding,
+    playbackBackend: playbackBackend ?? this.playbackBackend,
+    androidVideoOutput: androidVideoOutput ?? this.androidVideoOutput,
+    androidAudioOutput: androidAudioOutput ?? this.androidAudioOutput,
+    playbackCache: playbackCache ?? this.playbackCache,
+    defaultPlaybackRate: defaultPlaybackRate ?? this.defaultPlaybackRate,
+    playbackRates: playbackRates ?? this.playbackRates,
+    rememberPlaybackRate: rememberPlaybackRate ?? this.rememberPlaybackRate,
+    defaultVolume: defaultVolume ?? this.defaultVolume,
+    rememberVolumeGlobally:
+        rememberVolumeGlobally ?? this.rememberVolumeGlobally,
+    audioNormalization: audioNormalization ?? this.audioNormalization,
+    danmakuArea: danmakuArea ?? this.danmakuArea,
+    danmakuTopMargin: danmakuTopMargin ?? this.danmakuTopMargin,
+    danmakuLineSpacing: danmakuLineSpacing ?? this.danmakuLineSpacing,
+    danmakuSpeed: danmakuSpeed ?? this.danmakuSpeed,
+    danmakuMaxPerSecond: danmakuMaxPerSecond ?? this.danmakuMaxPerSecond,
+    danmakuMaxOnScreen: danmakuMaxOnScreen ?? this.danmakuMaxOnScreen,
+    danmakuScrollEnabled: danmakuScrollEnabled ?? this.danmakuScrollEnabled,
+    danmakuTopEnabled: danmakuTopEnabled ?? this.danmakuTopEnabled,
+    danmakuBottomEnabled: danmakuBottomEnabled ?? this.danmakuBottomEnabled,
+    danmakuFont: danmakuFont ?? this.danmakuFont,
+    danmakuSystemFontFamily:
+        danmakuSystemFontFamily ?? this.danmakuSystemFontFamily,
+    danmakuBold: danmakuBold ?? this.danmakuBold,
+    danmakuStyle: danmakuStyle ?? this.danmakuStyle,
+    danmakuMergeDuplicates:
+        danmakuMergeDuplicates ?? this.danmakuMergeDuplicates,
+    danmakuBlockColored: danmakuBlockColored ?? this.danmakuBlockColored,
+    danmakuMinimumWeight: danmakuMinimumWeight ?? this.danmakuMinimumWeight,
+    danmakuOffset: danmakuOffset ?? this.danmakuOffset,
+    danmakuBlockedWords: List.unmodifiable(
+      danmakuBlockedWords ?? this.danmakuBlockedWords,
+    ),
+    subtitlesEnabled: subtitlesEnabled ?? this.subtitlesEnabled,
+    subtitleFont: subtitleFont ?? this.subtitleFont,
+    subtitleSystemFontFamily:
+        subtitleSystemFontFamily ?? this.subtitleSystemFontFamily,
+    subtitleFontScale: subtitleFontScale ?? this.subtitleFontScale,
+    subtitleBackgroundOpacity:
+        subtitleBackgroundOpacity ?? this.subtitleBackgroundOpacity,
+    subtitleBottomPadding: subtitleBottomPadding ?? this.subtitleBottomPadding,
+    sponsorBlockMode: sponsorBlockMode ?? this.sponsorBlockMode,
+    autoSkipPgcIntroOutro: autoSkipPgcIntroOutro ?? this.autoSkipPgcIntroOutro,
+    sponsorBlockBottomPadding:
+        sponsorBlockBottomPadding ?? this.sponsorBlockBottomPadding,
+    sponsorBlockCategories: List.unmodifiable(
+      sponsorBlockCategories ?? this.sponsorBlockCategories,
+    ),
+  );
+
+  static final supportedQualities = List<int>.unmodifiable(
+    videoQualityOptions.keys,
+  );
+  // Live qn values are independent of VOD; zero asks the server to choose.
+  static const networkLiveQuality = -1;
+  static const liveQualityOptions = {
+    networkLiveQuality: 'Có mạng (mặc định)',
+    0: 'Tự động',
+    80: 'Mịn màng',
+    150: 'HD',
+    250: 'Siêu nét',
+    400: 'Blu-ray',
+    10000: 'Bức tranh gốc',
+    15000: '2K',
+    20000: '4K',
+    30000: 'Dolby',
+  };
+  static const supportedSponsorCategories = [
+    'sponsor',
+    'intro',
+    'outro',
+    'selfpromo',
+    'interaction',
+    'preview',
+  ];
+  AppSettings normalized() {
+    String family(String value) {
+      final trimmed = value.trim();
+      return trimmed.length <= 200 &&
+              !RegExp(r'[\x00-\x1f\x7f]').hasMatch(trimmed)
+          ? trimmed
+          : '';
+    }
+
+    double bounded(double value, double min, double max, double fallback) =>
+        value.isFinite ? value.clamp(min, max) : fallback;
+    int cacheMiB(int value, int min, int fallback) =>
+        value >= min && value <= maximumPlaybackCacheMiB ? value : fallback;
+    final subtitleFamily = family(subtitleSystemFontFamily);
+    return copyWith(
+      playbackCache: (
+        videoForwardMiB: cacheMiB(
+          playbackCache.videoForwardMiB,
+          1,
+          defaultPlaybackCache.videoForwardMiB,
+        ),
+        videoBackwardMiB: cacheMiB(
+          playbackCache.videoBackwardMiB,
+          0,
+          defaultPlaybackCache.videoBackwardMiB,
+        ),
+        liveForwardMiB: cacheMiB(
+          playbackCache.liveForwardMiB,
+          1,
+          defaultPlaybackCache.liveForwardMiB,
+        ),
+      ),
+      wheelDampingRatio: bounded(wheelDampingRatio, .5, 2, 1.3),
+      wheelScrollDistanceMultiplier: bounded(
+        wheelScrollDistanceMultiplier,
+        .25,
+        4,
+        1,
+      ),
+      wheelScrollDurationMultiplier: bounded(
+        wheelScrollDurationMultiplier,
+        .25,
+        3,
+        defaultWheelScrollDurationMultiplier,
+      ),
+      systemFontFamily: family(systemFontFamily),
+      danmakuSystemFontFamily: family(danmakuSystemFontFamily),
+      preferredQuality: supportedQualities.contains(preferredQuality)
+          ? preferredQuality
+          : 80,
+      preferredLiveQuality: liveQualityOptions.containsKey(preferredLiveQuality)
+          ? preferredLiveQuality
+          : networkLiveQuality,
+      liveStreamPreference: LiveStreamPreference.fromJson(
+        liveStreamPreference.toJson(),
+      ),
+      defaultPlaybackRate: PlaybackRates.nearest(
+        defaultPlaybackRate,
+        playbackRates,
+      ),
+      defaultVolume: bounded(defaultVolume, 0, 100, 100),
+      featuredOverlayBackgroundOpacity: bounded(
+        featuredOverlayBackgroundOpacity,
+        0,
+        100,
+        defaultFeaturedOverlayBackgroundOpacity,
+      ),
+      danmakuOpacity: bounded(danmakuOpacity, .2, 1, .8),
+      danmakuFontScale: bounded(danmakuFontScale, .2, 1.5, 1),
+      danmakuSendStyle: (
+        colorful: danmakuSendStyle.colorful,
+        mode: const [1, 4, 5].contains(danmakuSendStyle.mode)
+            ? danmakuSendStyle.mode
+            : 1,
+        color: danmakuSendStyle.color >= 0 && danmakuSendStyle.color <= 0xffffff
+            ? danmakuSendStyle.color
+            : 0xffffff,
+      ),
+      danmakuArea: bounded(danmakuArea, .25, 1, .75),
+      danmakuTopMargin: bounded(danmakuTopMargin, 0, 200, 0),
+      danmakuLineSpacing: bounded(danmakuLineSpacing, 0, 100, 5),
+      danmakuSpeed: bounded(danmakuSpeed, .5, 2, 1),
+      danmakuMaxPerSecond: danmakuMaxPerSecond.clamp(0, 100),
+      danmakuMaxOnScreen: danmakuMaxOnScreen.clamp(0, 120),
+      danmakuMinimumWeight: danmakuMinimumWeight.clamp(0, 10),
+      danmakuOffset: Duration(
+        milliseconds: danmakuOffset.inMilliseconds.clamp(-60000, 60000),
+      ),
+      danmakuBlockedWords: danmakuBlockedWords
+          .map((word) => word.trim())
+          .where((word) => word.isNotEmpty)
+          .map((word) => word.length > 100 ? word.substring(0, 100) : word)
+          .toSet()
+          .take(200)
+          .toList(),
+      subtitleFont:
+          subtitleFont == SubtitleFontPreference.installed &&
+              subtitleFamily.isEmpty
+          ? SubtitleFontPreference.interface
+          : subtitleFont,
+      subtitleSystemFontFamily: subtitleFamily,
+      subtitleFontScale: bounded(subtitleFontScale, .5, 2, 1),
+      subtitleBackgroundOpacity: bounded(subtitleBackgroundOpacity, 0, 1, .45),
+      subtitleBottomPadding: bounded(subtitleBottomPadding, 0, 240, 24),
+      sponsorBlockBottomPadding: bounded(
+        sponsorBlockBottomPadding,
+        0,
+        240,
+        120,
+      ),
+      sponsorBlockCategories: sponsorBlockCategories
+          .where(supportedSponsorCategories.contains)
+          .toSet()
+          .toList(),
+    );
+  }
+}

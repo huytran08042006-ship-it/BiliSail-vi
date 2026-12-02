@@ -1,0 +1,164 @@
+import '../playback_cache_limits.dart';
+import 'player_contract.dart';
+
+/// In-memory preparation plan. Never serialize media addresses or headers.
+final class ValidatedSource {
+  const ValidatedSource({
+    required this.source,
+    required this.options,
+    required this.media,
+    this.audio,
+    this.requiresVideo = false,
+    this.audioOnly = false,
+    this.silent = false,
+    this.live = false,
+  });
+
+  final ResolvedMediaSource source;
+  final OpenOptions options;
+  final MediaTrack media;
+  final MediaTrack? audio;
+  final bool requiresVideo, audioOnly, silent, live;
+
+  static bool validGain(double value) =>
+      value.isFinite && value >= -60 && value <= 30;
+
+  static ValidatedSource validate(
+    ResolvedMediaSource source,
+    OpenOptions options,
+    int generation, {
+    Set<String> schemes = const {'http', 'https', 'file'},
+  }) {
+    Never invalid(
+      String message, [
+      PlayerFailureKind kind = PlayerFailureKind.invalidSource,
+    ]) => throw PlayerFailure(kind, message, generation);
+    final cacheLimits = options.cacheLimits;
+    if (options.startPosition < Duration.zero ||
+        options.openTimeout <= Duration.zero ||
+        !options.rate.isFinite ||
+        options.rate <= 0 ||
+        !options.volume.isFinite ||
+        options.volume < 0 ||
+        options.volume > 100 ||
+        !validGain(options.audioGainDb) ||
+        options.maxBufferAhead <= Duration.zero ||
+        options.maxBufferAhead > OpenOptions.maximumBufferAhead ||
+        (cacheLimits != null && !isValidPlaybackCacheLimits(cacheLimits))) {
+      invalid('Tham số phát không hợp lệ');
+    }
+    final (
+      media,
+      audio,
+      requiresVideo,
+      audioOnly,
+      silent,
+      live,
+    ) = switch (source) {
+      ProgressiveSource(:final media, :final isAudioOnly, :final isLive) => (
+        media,
+        null,
+        false,
+        isAudioOnly,
+        false,
+        isLive,
+      ),
+      ManifestSource(:final media, :final isLive) => (
+        media,
+        null,
+        false,
+        false,
+        false,
+        isLive,
+      ),
+      DashPairSource(
+        :final video,
+        :final audio,
+        :final isIntentionallySilent,
+      ) =>
+        (
+          video,
+          audio,
+          true,
+          false,
+          audio == null && isIntentionallySilent,
+          false,
+        ),
+      DashVideoSource(:final video) => (video, null, true, false, true, false),
+    };
+    if (source is DashPairSource && audio == null && !silent) {
+      invalid('Thiếu bản âm thanh DASH');
+    }
+    if (source is DashVideoSource && options.volume != 0) invalid('Không có bản xem trước bản âm thanh nào phải bị tắt tiếng');
+    for (final track in [media, ?audio]) {
+      if (!schemes.contains(track.uri.scheme) ||
+          track.uri.userInfo.isNotEmpty ||
+          (track.uri.scheme != 'file' && track.uri.host.isEmpty)) {
+        invalid('Địa chỉ phương tiện không được hỗ trợ');
+      }
+      final names = <String>{};
+      for (final entry in track.requestPolicy.headers.entries) {
+        final name = entry.key.toLowerCase();
+        if (!{'user-agent', 'referer', 'origin', 'accept'}.contains(name) ||
+            !names.add(name) ||
+            entry.key.contains(RegExp(r'[\r\n]')) ||
+            entry.value.contains(RegExp(r'[\r\n]'))) {
+          invalid('Tiêu đề yêu cầu phương tiện không được hỗ trợ', PlayerFailureKind.unsupportedHeaders);
+        }
+      }
+    }
+    Map<String, String> headers(MediaTrack track) => {
+      for (final entry in track.requestPolicy.headers.entries)
+        entry.key.toLowerCase(): entry.value,
+    };
+    final first = headers(media);
+    if (audio != null) {
+      final second = headers(audio);
+      if (first.length != second.length ||
+          first.entries.any((entry) => second[entry.key] != entry.value)) {
+        invalid('Tiêu đề yêu cầu phân chia phải giống nhau', PlayerFailureKind.unsupportedHeaders);
+      }
+    }
+    const previewWindow = Duration(seconds: 5);
+    // MediaCodec direct output bypasses mpv's color conversion. Flutter's
+    // texture has no HDR passthrough contract, so use the GPU renderer while
+    // retaining the requested decoder. Normalize before allocation/reuse.
+    final androidOutput = !audioOnly && media.isHdr
+        ? AndroidVideoOutputMode.renderedTexture
+        : options.androidVideoOutput;
+    final effectiveOptions =
+        live ||
+            androidOutput != options.androidVideoOutput ||
+            (source is DashVideoSource &&
+                options.maxBufferAhead > previewWindow)
+        ? OpenOptions(
+            startPosition: live ? Duration.zero : options.startPosition,
+            play: options.play,
+            rate: live ? 1 : options.rate,
+            volume: options.volume,
+            audioGainDb: options.audioGainDb,
+            videoDecoding: options.videoDecoding,
+            androidVideoOutput: androidOutput,
+            openTimeout: options.openTimeout,
+            hasNetworkAlternative: options.hasNetworkAlternative,
+            androidAudioOutput: options.androidAudioOutput,
+            cacheLimits: options.cacheLimits,
+            retainPresentation: options.retainPresentation,
+            preload: options.preload,
+            maxBufferAhead: source is DashVideoSource
+                ? previewWindow
+                : options.requestedBufferAhead,
+          )
+        : options;
+    return ValidatedSource(
+      source: source,
+      options: effectiveOptions,
+      media: media,
+      audio: audio,
+      requiresVideo: requiresVideo,
+      audioOnly: audioOnly,
+      silent: silent,
+      live: live,
+    );
+  }
+}

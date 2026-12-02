@@ -1,0 +1,533 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'app_dialog.dart';
+import '../../core/platform/external_links.dart';
+import '../../core/presentation/history_back_region.dart';
+import '../../domain/dynamic_post.dart';
+import '../../domain/user.dart';
+import '../../domain/video.dart';
+import 'app_notice.dart';
+import 'content_detail_page.dart';
+import 'dynamic_post_card.dart';
+import 'comments_panel.dart';
+import 'dynamic_detail_layout.dart';
+import '../../features/article/presentation/article_screen.dart';
+import '../../features/dynamic/application/dynamic_actions_controller.dart';
+import '../../features/dynamic/application/dynamic_content_state.dart';
+import '../../features/dynamic/application/dynamic_management_controller.dart';
+import '../../features/dynamic/domain/dynamic_link.dart';
+import 'dynamic_post_menu.dart';
+import 'dynamic_poll_dialog.dart';
+import 'dynamic_content_card.dart';
+import 'dynamic_reservation_card.dart';
+import 'workspace_link.dart';
+
+class InteractiveDynamicPostCard extends ConsumerWidget {
+  const InteractiveDynamicPostCard({
+    super.key,
+    required this.post,
+    this.onOpenUser,
+    this.onOpenVideo,
+    this.onOpenLink,
+    this.onLogin,
+    this.expansionState,
+    this.inDetail = false,
+  });
+  final DynamicPost post;
+  final ValueChanged<UserId>? onOpenUser;
+  final ValueChanged<VideoSummary>? onOpenVideo;
+  final ValueChanged<Uri>? onOpenLink;
+  final VoidCallback? onLogin;
+  final DynamicPostExpansionState? expansionState;
+  final bool inDetail;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final provider = dynamicActionsProvider(post.id);
+    final state = ref.watch(provider);
+    final controller = ref.read(provider.notifier);
+    final content = ref.watch(dynamicContentProvider);
+    final management = ref.watch(dynamicManagementProvider(post.id));
+    final current = content.posts[post.id] ?? state.detail ?? post;
+    if (content.hidden(current)) {
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: Text(
+          content.removed.contains(current.id) ? 'Cập nhật đã bị xóa' : 'Chủ sở hữu UP đã bị chặn tạm thời',
+        ),
+      );
+    }
+    void share() =>
+        unawaited(showDynamicShareDialog(context, current, onLogin: onLogin));
+
+    void login() =>
+        onLogin != null ? onLogin!() : showAppNotice(context, 'Vui lòng đăng nhập để thực hiện');
+    void link(Uri url) {
+      final poll = dynamicPollId(url);
+      if (poll != null) {
+        if (WorkspaceLinkScope.openingInBackground) return;
+        unawaited(
+          showDynamicPollDialog(
+            context,
+            poll,
+            dynamicId:
+                url.queryParameters['dynamic_id'] ??
+                _pollDynamicId(current, poll),
+            onLogin: login,
+            onOpenUser: onOpenUser,
+          ),
+        );
+      } else {
+        onOpenLink?.call(url);
+      }
+    }
+
+    void message() {
+      if (!context.mounted) return;
+      final message = ref.read(provider).message;
+      if (message != null) showAppNotice(context, message);
+    }
+
+    Future<void> details({bool focusComments = false}) async {
+      var value = current;
+      if (value.commentTarget == null &&
+          !value.commentForbidden &&
+          !value.unavailable) {
+        final refreshed = await controller.refresh();
+        if (!context.mounted) return;
+        if (!refreshed) message();
+        value = ref.read(provider).detail ?? current;
+      }
+      if (!context.mounted) return;
+      final container = ProviderScope.containerOf(context);
+      await showAppDialog<void>(
+        context: context,
+        builder: (context) {
+          final detail = UncontrolledProviderScope(
+            container: container,
+            child: DynamicDetailPage(
+              post: value,
+              inDialog: true,
+              focusComments: focusComments,
+              onOpenUser: onOpenUser,
+              onOpenVideo: onOpenVideo,
+              onOpenLink: onOpenLink,
+              onLogin: onLogin,
+            ),
+          );
+          if (Theme.of(context).platform != TargetPlatform.iOS) return detail;
+          return HistoryBackRegion(
+            enabled: true,
+            identity: value.id,
+            onBack: () => unawaited(Navigator.of(context).maybePop()),
+            child: detail,
+          );
+        },
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DynamicPostCard(
+          post: current,
+          contentCardBuilder: (owner, card) => card.reservation == null
+              ? DynamicContentCardView(card: card, onOpenLink: link)
+              : DynamicReservationCard(
+                  post: owner,
+                  card: card,
+                  onOpenLink: link,
+                  onLogin: login,
+                ),
+          inDetail: inDetail,
+          expansionState: expansionState,
+          onOpenUser: onOpenUser,
+          onOpenVideo: onOpenVideo,
+          onOpenLink: link,
+          liked: state.liked,
+          likeCount: state.likeCount,
+          repostCount: state.repostCount,
+          busy: state.busy || management.busy,
+          onMore: () => showDynamicPostMenu(
+            context,
+            current,
+            onShare: share,
+            onOpenLink: onOpenLink,
+            onLogin: onLogin,
+          ),
+          onOpenDetail: inDetail ? null : () => unawaited(details()),
+          onShare: share,
+          onComment: inDetail || current.unavailable || current.commentForbidden
+              ? null
+              : () => unawaited(details(focusComments: true)),
+          onLike:
+              current.unavailable ||
+                  current.likeForbidden ||
+                  state.likeUncertain
+              ? null
+              : () async {
+                  if (!state.signedIn) {
+                    login();
+                    return;
+                  }
+                  await controller.toggleLike(current);
+                  message();
+                },
+        ),
+        if (state.likeUncertain)
+          TextButton.icon(
+            onPressed: state.busy
+                ? null
+                : () async {
+                    await controller.refresh();
+                    message();
+                  },
+            icon: const Icon(Icons.refresh),
+            label: const Text('Kết quả thích chưa được xác nhận, trạng thái làm mới'),
+          ),
+      ],
+    );
+  }
+}
+
+String? _pollDynamicId(DynamicPost post, String pollId) {
+  if (post.contentCards.any(
+        (card) => card.url != null && dynamicPollId(card.url!) == pollId,
+      ) ||
+      post.spans.any(
+        (span) =>
+            span.linkUrl != null && dynamicPollId(span.linkUrl!) == pollId,
+      )) {
+    return post.id;
+  }
+  final original = post.original;
+  return original == null ? null : _pollDynamicId(original, pollId);
+}
+
+class DynamicDetailPage extends ConsumerWidget {
+  const DynamicDetailPage({
+    super.key,
+    required this.post,
+    required this.focusComments,
+    this.inDialog = false,
+    this.onOpenUser,
+    this.onOpenVideo,
+    this.onOpenLink,
+    this.onLogin,
+  });
+  final DynamicPost post;
+  final bool focusComments, inDialog;
+  final ValueChanged<UserId>? onOpenUser;
+  final ValueChanged<VideoSummary>? onOpenVideo;
+  final ValueChanged<Uri>? onOpenLink;
+  final VoidCallback? onLogin;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    void close() => Navigator.pop(context);
+    ValueChanged<T>? navigate<T>(ValueChanged<T>? open) =>
+        open == null || !inDialog
+        ? open
+        : (target) {
+            close();
+            open(target);
+          };
+    final openUser = navigate(onOpenUser);
+    final openLink = navigate(onOpenLink);
+    if (post.articleAddress case final address? when !post.unavailable) {
+      final reader = ArticleScreen(
+        key: ValueKey(address),
+        address: address,
+        focusComments: focusComments,
+        onBack: inDialog ? close : null,
+        onOpenUser: (id) => openUser?.call(id),
+        onOpenLink: (url) => openLink?.call(url),
+        onOpenWeb: (url) async {
+          var opened = false;
+          try {
+            opened = await ref.read(webLinkOpenerProvider)(url);
+          } on PlatformException {
+            opened = false;
+          }
+          if (!opened && context.mounted) {
+            showAppNotice(context, 'Không mở được liên kết, vui lòng thử lại sau');
+          }
+        },
+        onLogin: onLogin ?? () => showAppNotice(context, 'Vui lòng đăng nhập để thực hiện'),
+      );
+      return inDialog
+          ? Dialog(
+              insetPadding: const EdgeInsets.all(12),
+              constraints: const BoxConstraints(
+                maxWidth: 1280,
+                maxHeight: 1000,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: SizedBox(width: 1280, child: reader),
+            )
+          : reader;
+    }
+    return ContentDetailPage(
+      title: 'Chi tiết bảng tin',
+      inDialog: inDialog,
+      backButtonKey: const ValueKey('dynamic-detail-back'),
+      body: DynamicDetailContent(
+        post: post,
+        focusComments: focusComments,
+        onOpenUser: openUser,
+        onOpenVideo: navigate(onOpenVideo),
+        onOpenLink: openLink,
+        onLogin: onLogin,
+      ),
+    );
+  }
+}
+
+class DynamicDetailContent extends ConsumerStatefulWidget {
+  const DynamicDetailContent({
+    super.key,
+    required this.post,
+    this.focusComments = false,
+    this.onOpenUser,
+    this.onOpenVideo,
+    this.onOpenLink,
+    this.onLogin,
+  });
+
+  final DynamicPost post;
+  final bool focusComments;
+  final ValueChanged<UserId>? onOpenUser;
+  final ValueChanged<VideoSummary>? onOpenVideo;
+  final ValueChanged<Uri>? onOpenLink;
+  final VoidCallback? onLogin;
+
+  @override
+  ConsumerState<DynamicDetailContent> createState() =>
+      _DynamicDetailContentState();
+}
+
+class _DynamicDetailContentState extends ConsumerState<DynamicDetailContent> {
+  final _expansion = DynamicPostExpansionState();
+
+  @override
+  void initState() {
+    super.initState();
+    _expansion.setExpanded(widget.post.id, true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final post =
+        ref.watch(dynamicActionsProvider(widget.post.id)).detail ?? widget.post;
+    final target = post.commentTarget;
+    return DynamicDetailLayout(
+      focusComments: widget.focusComments,
+      content: InteractiveDynamicPostCard(
+        post: post,
+        inDetail: true,
+        expansionState: _expansion,
+        onOpenUser: widget.onOpenUser,
+        onOpenVideo: widget.onOpenVideo,
+        onOpenLink: widget.onOpenLink,
+        onLogin: widget.onLogin,
+      ),
+      comments: target == null || post.commentForbidden || post.unavailable
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  post.commentForbidden ? 'Bình luận đã bị đóng cho bài viết này' : 'Bản cập nhật này chưa hỗ trợ bình luận. Vui lòng kiểm tra nó trên trang chính thức.',
+                ),
+              ),
+            )
+          : CommentsPanel(
+              target: target,
+              replyCount: post.commentCount,
+              onOpenUser: widget.onOpenUser,
+              onLogin: widget.onLogin,
+            ),
+    );
+  }
+}
+
+class _DialogHeader extends StatelessWidget {
+  const _DialogHeader({required this.title, this.busy = false});
+  final String title;
+  final bool busy;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+        ),
+        IconButton(
+          tooltip: 'Đóng',
+          onPressed: busy ? null : () => Navigator.pop(context),
+          icon: const Icon(Icons.close),
+        ),
+      ],
+    ),
+  );
+}
+
+Future<void> showDynamicShareDialog(
+  BuildContext context,
+  DynamicPost post, {
+  Uri? articleUrl,
+  VoidCallback? onLogin,
+}) {
+  final container = ProviderScope.containerOf(context, listen: false);
+  return showAppDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => UncontrolledProviderScope(
+      container: container,
+      child: _ShareDialog(post: post, articleUrl: articleUrl, onLogin: onLogin),
+    ),
+  );
+}
+
+class _ShareDialog extends ConsumerStatefulWidget {
+  const _ShareDialog({required this.post, this.articleUrl, this.onLogin});
+  final Uri? articleUrl;
+  final DynamicPost post;
+  final VoidCallback? onLogin;
+  @override
+  ConsumerState<_ShareDialog> createState() => _ShareDialogState();
+}
+
+class _ShareDialogState extends ConsumerState<_ShareDialog> {
+  final _text = TextEditingController();
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = dynamicActionsProvider(widget.post.id);
+    final state = ref.watch(provider);
+    final controller = ref.read(provider.notifier);
+    // Account changes invalidate both pending writes and the visible draft.
+    ref.listen(
+      provider.select((value) => (value.accountScope, value.sessionEpoch)),
+      (_, _) => _text.clear(),
+    );
+    final article = widget.articleUrl != null;
+    final url =
+        (widget.articleUrl ?? Uri.https('t.bilibili.com', '/${widget.post.id}'))
+            .toString();
+    return PopScope(
+      canPop: !state.busy,
+      child: Dialog(
+        insetPadding: const EdgeInsets.all(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _DialogHeader(
+                    title: article ? 'Cột chuyển tiếp' : 'Chia sẻ bài đăng',
+                    busy: state.busy,
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        await Clipboard.setData(ClipboardData(text: url));
+                        if (context.mounted) {
+                          showAppNotice(
+                            context,
+                            article ? 'Đã sao chép liên kết bài viết' : 'Đã sao chép liên kết động',
+                          );
+                        }
+                      } on PlatformException {
+                        if (context.mounted) {
+                          showAppNotice(context, 'Sao chép không thành công, vui lòng thử lại sau');
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.copy),
+                    label: Text(article ? 'Sao chép liên kết cột' : 'Sao chép liên kết động'),
+                  ),
+                  const Divider(),
+                  TextField(
+                    controller: _text,
+                    enabled:
+                        !state.busy &&
+                        state.signedIn &&
+                        !widget.post.unavailable &&
+                        !widget.post.repostForbidden,
+                    maxLength: 1000,
+                    minLines: 2,
+                    maxLines: 5,
+                    decoration: const InputDecoration(
+                      hintText: 'Hãy cho chúng tôi biết lý do chuyển tiếp (tùy chọn)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  if (state.message != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(state.message!),
+                    ),
+                  if (state.repostUncertain)
+                    TextButton(
+                      onPressed: controller.acknowledgeRepost,
+                      child: const Text('Tôi đã kiểm tra kết quả và cho phép chuyển tiếp lại'),
+                    ),
+                  FilledButton(
+                    onPressed:
+                        state.busy ||
+                            state.repostUncertain ||
+                            widget.post.unavailable ||
+                            widget.post.repostForbidden
+                        ? null
+                        : () async {
+                            if (!state.signedIn) {
+                              if (widget.onLogin != null) {
+                                Navigator.pop(context);
+                                widget.onLogin!();
+                              } else {
+                                showAppNotice(context, 'Vui lòng đăng nhập để thực hiện');
+                              }
+                              return;
+                            }
+                            if (await controller.repost(
+                                  widget.post,
+                                  _text.text,
+                                ) &&
+                                context.mounted) {
+                              Navigator.pop(context);
+                              showAppNotice(context, 'Đã đăng lại bài');
+                            }
+                          },
+                    child: Text(
+                      state.busy
+                          ? 'Đang đăng lại…'
+                          : widget.post.repostForbidden
+                          ? 'Bản cập nhật này bị cấm chuyển tiếp'
+                          : state.signedIn
+                          ? 'Đăng lại bài'
+                          : 'Chuyển tiếp sau khi đăng nhập',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
