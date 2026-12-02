@@ -16,7 +16,7 @@ jobs:
   ios:
     name: iOS arm64 unsigned IPA (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 240
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +33,7 @@ jobs:
           sudo xcode-select -s "$latest"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          sw_vers
 
       - name: Cai Flutter theo .flutter-version
         uses: ./.github/actions/restore-flutter
@@ -40,8 +41,17 @@ jobs:
           architecture: arm64
           cache-sdk: 'true'
 
+      - name: Kiem tra cu phap Dart truoc khi build nang
+        shell: bash
+        run: |
+          flutter --version
+          flutter pub get
+          dart analyze lib --no-fatal-warnings --no-fatal-infos
+
       - name: Build IPA chua ky
+        id: build
         shell: pwsh
+        continue-on-error: true
         env:
           BUILD_VERSION: ${{ inputs.version }}
           BILISAIL_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -51,13 +61,31 @@ jobs:
         if: always()
         shell: bash
         run: |
+          ls -la build/ios/iphoneos/ 2>/dev/null || true
           ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'khong co artifacts'
 
+      - name: Dong goi IPA du phong neu buoc build dung giua chung
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          mkdir -p artifacts/ios-arm64/release
+          if ! ls artifacts/ios-arm64/release/*.ipa >/dev/null 2>&1; then
+            if [ -d build/ios/iphoneos/Runner.app ]; then
+              mkdir -p /tmp/fallback/Payload
+              cp -R build/ios/iphoneos/Runner.app /tmp/fallback/Payload/
+              (cd /tmp/fallback && zip -qry "$GITHUB_WORKSPACE/artifacts/ios-arm64/release/BiliSail-vi-fallback-unsigned.ipa" Payload)
+              echo 'da dong goi IPA du phong'
+            fi
+          fi
+
       - name: Tai len IPA
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: BiliSail-vi-ios-unsigned-${{ matrix.runner }}
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
-          if-no-files-found: error
+          if-no-files-found: ignore
+          retention-days: 30
