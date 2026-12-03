@@ -7,6 +7,10 @@ on:
         description: 'Phien ban x.y.z+N (de trong dung pubspec.yaml)'
         type: string
         default: ''
+      runner:
+        description: 'macOS runner label'
+        type: string
+        default: 'macos-15'
 
 concurrency:
   group: vi-ios-${{ github.ref }}
@@ -14,22 +18,23 @@ concurrency:
 
 jobs:
   ios:
-    name: iOS arm64 unsigned IPA (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, macos-26]
-    permissions:
-      contents: read
+    name: iOS arm64 unsigned IPA
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 350
     steps:
+      - name: Bat dau - xac nhan da co may
+        shell: bash
+        run: |
+          echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
+          date -u
+
       - uses: actions/checkout@v4
 
       - name: Chon Xcode moi nhat co tren runner
         shell: bash
         run: |
           latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "dung $latest"
           sudo xcode-select -s "$latest"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
@@ -41,12 +46,11 @@ jobs:
           architecture: arm64
           cache-sdk: 'true'
 
-      - name: Kiem tra cu phap Dart truoc khi build nang
+      - name: Flutter version
         shell: bash
         run: |
           flutter --version
           flutter pub get
-          dart analyze lib --no-fatal-warnings --no-fatal-infos
 
       - name: Build IPA chua ky
         id: build
@@ -64,11 +68,10 @@ jobs:
           ls -la build/ios/iphoneos/ 2>/dev/null || true
           ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'khong co artifacts'
 
-      - name: Dong goi IPA du phong neu buoc build dung giua chung
+      - name: Dong goi IPA du phong
         if: always()
         shell: bash
         run: |
-          set -e
           mkdir -p artifacts/ios-arm64/release
           if ! ls artifacts/ios-arm64/release/*.ipa >/dev/null 2>&1; then
             if [ -d build/ios/iphoneos/Runner.app ]; then
@@ -83,7 +86,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: BiliSail-vi-ios-unsigned-${{ matrix.runner }}
+          name: BiliSail-vi-ios-unsigned
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json

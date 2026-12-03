@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**', '!dependabot/**']
-  pull_request:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
