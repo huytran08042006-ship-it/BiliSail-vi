@@ -61,12 +61,14 @@ jobs:
           BILISAIL_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:BUILD_VERSION)) {
-            Write-Host 'Dung phien ban trong pubspec.yaml'
-            ./tool/build-release.ps1 -Target ios-arm64
-          } else {
-            ./tool/build-release.ps1 -Target ios-arm64 -Version $env:BUILD_VERSION
+          $v = $env:BUILD_VERSION
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            $m = Select-String -Path pubspec.yaml -Pattern '^version:\s*(.+)$' | Select-Object -First 1
+            if (!$m) { throw 'Khong tim thay version trong pubspec.yaml' }
+            $v = $m.Matches[0].Groups[1].Value.Trim()
+            Write-Host "Lay phien ban tu pubspec.yaml: $v"
           }
+          ./tool/build-release.ps1 -Target ios-arm64 -Version $v
 
       - name: Liet ke san pham
         if: always()
