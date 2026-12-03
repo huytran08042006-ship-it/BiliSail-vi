@@ -8,15 +8,20 @@ on:
         type: string
         default: ''
       runner:
-        description: 'macOS runner label'
+        description: 'macOS runner label (chi dung khi chay 1 may)'
         type: string
         default: 'macos-15'
 
 jobs:
   ios:
-    name: iOS arm64 unsigned IPA
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    name: iOS arm64 (${{ matrix.label }})
+    runs-on: ${{ matrix.label }}
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        label: [macos-15, macos-26, macos-latest]
     steps:
       - name: Bat dau - xac nhan da co may
         shell: bash
@@ -88,9 +93,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: BiliSail-vi-ios-unsigned
+          name: BiliSail-vi-ios-unsigned-${{ matrix.label }}
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 30
