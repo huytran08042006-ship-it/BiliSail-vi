@@ -51,11 +51,17 @@ jobs:
       - name: Build IPA chua ky
         id: build
         shell: pwsh
-        continue-on-error: true
         env:
           BUILD_VERSION: ${{ inputs.version }}
           BILISAIL_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./tool/build-release.ps1 -Target ios-arm64 -Version $env:BUILD_VERSION
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:BUILD_VERSION)) {
+            Write-Host 'Dung phien ban trong pubspec.yaml'
+            ./tool/build-release.ps1 -Target ios-arm64
+          } else {
+            ./tool/build-release.ps1 -Target ios-arm64 -Version $env:BUILD_VERSION
+          }
 
       - name: Liet ke san pham
         if: always()
@@ -86,5 +92,5 @@ jobs:
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
