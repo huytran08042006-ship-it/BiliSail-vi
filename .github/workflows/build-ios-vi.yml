@@ -28,7 +28,7 @@ jobs:
           echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
           date -u
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Chon Xcode moi nhat co tren runner
         shell: bash
