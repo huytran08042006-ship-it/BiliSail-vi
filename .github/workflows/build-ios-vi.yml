@@ -12,10 +12,6 @@ on:
         type: string
         default: 'macos-15'
 
-concurrency:
-  group: vi-ios-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   ios:
     name: iOS arm64 unsigned IPA
