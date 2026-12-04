@@ -14,14 +14,9 @@ on:
 
 jobs:
   ios:
-    name: iOS arm64 (${{ matrix.label }})
-    runs-on: ${{ matrix.label }}
+    name: iOS arm64 (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        label: [macos-15, macos-26, macos-latest]
     steps:
       - name: Bat dau - xac nhan da co may
         shell: bash
@@ -99,7 +94,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: BiliSail-vi-ios-unsigned-${{ matrix.label }}
+          name: BiliSail-vi-ios-unsigned-${{ inputs.runner }}
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
