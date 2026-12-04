@@ -270,7 +270,39 @@ try {
 
   switch ($Target) {
     'ios-arm64' {
-      Invoke-BuildStage 'Flutter iOS build' { Invoke-BuildDependencyCommand flutter (@('build', 'ios', '--no-codesign') + $versionArgs) }
+      $iosLog = Join-Path $outputRoot 'diagnostics/flutter-ios-build.log'
+      New-Item -ItemType Directory -Path (Split-Path $iosLog -Parent) -Force | Out-Null
+      Invoke-BuildStage 'Flutter iOS build' {
+        & flutter @(@('build', 'ios', '--no-codesign', '-v') + $versionArgs) 2>&1 |
+          ForEach-Object { "$_" } | Set-Content -LiteralPath $iosLog
+        if ($LASTEXITCODE -ne 0) {
+          Get-Content -LiteralPath $iosLog -Tail 400 | Write-Host
+          Write-Warning "flutter build ios exited with code $LASTEXITCODE"
+        }
+      }
+      if (!(Test-Path -LiteralPath 'build/ios/iphoneos/Runner.app')) {
+        Invoke-BuildStage 'Xcode unsigned archive fallback' {
+          & flutter @(@('build', 'ios', '--config-only', '--no-codesign') + $versionArgs) 2>&1 | Write-Host
+          Push-Location ios
+          try {
+            if (Test-Path -LiteralPath 'Podfile') { & pod install 2>&1 | Write-Host }
+          } finally { Pop-Location }
+          $archive = 'build/Runner.xcarchive'
+          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Recurse -Force }
+          & xcodebuild @(
+            '-workspace', 'ios/Runner.xcworkspace', '-scheme', 'Runner', '-configuration', 'Release',
+            '-sdk', 'iphoneos', '-destination', 'generic/platform=iOS',
+            '-archivePath', $archive, 'archive',
+            'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=',
+            'CODE_SIGN_STYLE=Manual', 'DEVELOPMENT_TEAM=', 'PROVISIONING_PROFILE_SPECIFIER='
+          ) 2>&1 | Write-Host
+          $archivedApp = Join-Path $archive 'Products/Applications/Runner.app'
+          if (!(Test-Path -LiteralPath $archivedApp)) { throw "iOS build failed; see $iosLog" }
+          New-Item -ItemType Directory -Path 'build/ios/iphoneos' -Force | Out-Null
+          if (Test-Path -LiteralPath 'build/ios/iphoneos/Runner.app') { Remove-Item -LiteralPath 'build/ios/iphoneos/Runner.app' -Recurse -Force }
+          & ditto @($archivedApp, 'build/ios/iphoneos/Runner.app')
+        }
+      }
       $payload = Join-Path $outputRoot 'Payload'
       New-Item -ItemType Directory -Path $payload | Out-Null
       $app = Join-Path $payload 'Runner.app'

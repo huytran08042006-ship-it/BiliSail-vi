@@ -76,6 +76,10 @@ jobs:
         run: |
           ls -la build/ios/iphoneos/ 2>/dev/null || true
           ls -la artifacts/ios-arm64/release/ 2>/dev/null || echo 'khong co artifacts'
+          if [ -f artifacts/ios-arm64/diagnostics/flutter-ios-build.log ]; then
+            echo '--- flutter build log (tail) ---'
+            tail -80 artifacts/ios-arm64/diagnostics/flutter-ios-build.log || true
+          fi
 
       - name: Dong goi IPA du phong
         if: always()
@@ -99,5 +103,6 @@ jobs:
           path: |
             artifacts/ios-arm64/release/*.ipa
             artifacts/ios-arm64/release/*.json
+            artifacts/ios-arm64/diagnostics/*.log
           if-no-files-found: ignore
           retention-days: 30
